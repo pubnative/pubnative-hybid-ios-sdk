@@ -19,6 +19,7 @@
 @interface HyBidVASTMediaFilePicker()
 
 + (BOOL)isMIMETypeCompatible:(HyBidVASTMediaFile *)vastMediaFile;
++ (NSArray *)compatibleMediaFiles:(NSArray *)mediaFiles;
 
 @end
 
@@ -31,14 +32,7 @@
         return nil;
     }
     
-    // Go through the provided media files and only those that have a compatible MIME type.
-    NSMutableArray *compatibleMediaFiles = [[NSMutableArray alloc] init];
-    for (HyBidVASTMediaFile *vastMediaFile in mediaFiles) {
-        // Make sure that you have type specified for mediafile and ignore accordingly
-        if (vastMediaFile.type != nil && [self isMIMETypeCompatible:vastMediaFile]) {
-            [compatibleMediaFiles addObject:vastMediaFile];
-        }
-    }
+    NSArray *compatibleMediaFiles = [self compatibleMediaFiles:mediaFiles];
     if ([compatibleMediaFiles count] == 0) {
         return nil;
     }
@@ -78,6 +72,24 @@
     HyBidVASTMediaFile *toReturn = (HyBidVASTMediaFile *)sortedMediaFiles[bestMatch];
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Selected Media File: %@", toReturn.url]];
     return toReturn;
+}
+
++ (BOOL)hasCompatibleMediaFile:(NSArray *)mediaFiles {
+    return [[self compatibleMediaFiles:mediaFiles] count] > 0;
+}
+
++ (NSArray *)compatibleMediaFiles:(NSArray *)mediaFiles {
+    // Go through the provided media files and only those that have a compatible MIME type.
+    NSMutableArray *compatibleMediaFiles = [[NSMutableArray alloc] init];
+    for (HyBidVASTMediaFile *vastMediaFile in mediaFiles) {
+        // Make sure that you have type specified for mediafile and ignore accordingly.
+        // A media file without a URL can't be played, so another file or another Ad is used instead.
+        NSString *url = [vastMediaFile.url stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (vastMediaFile.type != nil && url.length > 0 && [self isMIMETypeCompatible:vastMediaFile]) {
+            [compatibleMediaFiles addObject:vastMediaFile];
+        }
+    }
+    return compatibleMediaFiles;
 }
 
 + (BOOL)isInternetReachable {

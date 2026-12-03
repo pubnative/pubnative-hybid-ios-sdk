@@ -43,4 +43,9 @@
 
 - (HyBidVASTCompanionAds *)companionAds;
 
+/**
+ Whether the Creative holds a Linear or NonLinearAds. VAST 4.2 3.12 requires at least one of them within an InLine Ad.
+ */
+- (BOOL)hasLinearOrNonLinearAds;
+
 @end

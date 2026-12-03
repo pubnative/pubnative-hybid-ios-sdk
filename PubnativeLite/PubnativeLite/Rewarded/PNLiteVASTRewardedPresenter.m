@@ -7,6 +7,7 @@
 #import "PNLiteVASTRewardedPresenter.h"
 #import "PNLiteVASTPlayerRewardedViewController.h"
 #import "HyBidVASTPlayerPresentation.h"
+#import "HyBidError.h"
 #if __has_include(<HyBid/HyBid-Swift.h>)
     #import <UIKit/UIKit.h>
     #import <HyBid/HyBid-Swift.h>
@@ -50,12 +51,21 @@
     [self.vastViewController loadFullScreenPlayerWithPresenter:self withAd:self.adModel];
 }
 
+- (void (^)(void))notShownOverVASTAd {
+    __weak typeof(self) weakSelf = self;
+    return ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        [strongSelf.delegate rewardedPresenter:strongSelf didFailWithError:[NSError hyBidRenderingRewarded]];
+    };
+}
+
 - (void)show {
-    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController onTopWithAd:self.ad];
+    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController onTopWithAd:self.ad notShownOverVASTAd:[self notShownOverVASTAd]];
 }
 
 - (void)showFromViewController:(UIViewController *)viewController {
-    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController fromViewController:viewController];
+    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController fromViewController:viewController withAd:self.ad notShownOverVASTAd:[self notShownOverVASTAd]];
 }
 
 - (void)hideFromViewController:(UIViewController *)viewController {

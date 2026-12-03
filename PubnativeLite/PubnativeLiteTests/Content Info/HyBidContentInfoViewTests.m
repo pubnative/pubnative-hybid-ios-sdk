@@ -20,7 +20,20 @@
 @interface HyBidContentInfoView (Testing)
 - (void)downloadCustomContentInfoViewIconWithCompletionBlock:(void (^)(BOOL isFinished))completionBlock;
 - (void)handleDisplay;
++ (UIImage *)downsampledIconImageWithData:(NSData *)data;
 @property (nonatomic, assign) BOOL adFeedbackViewRequested;
+@property (nonatomic, assign) BOOL iconDownloadStarted;
+@end
+
+// Counts icon downloads without going to the network.
+@interface HyBidContentInfoViewDownloadSpy : HyBidContentInfoView
+@property (nonatomic, assign) NSInteger iconDownloadCount;
+@end
+
+@implementation HyBidContentInfoViewDownloadSpy
+- (void)downloadCustomContentInfoViewIconWithCompletionBlock:(void (^)(BOOL isFinished))completionBlock {
+    self.iconDownloadCount++;
+}
 @end
 
 @interface HyBidContentInfoViewTestsFocusDelegate : NSObject <HyBidInterruptionDelegate>
@@ -276,6 +289,74 @@
     [HyBidInterruptionHandler.shared adFeedbackViewDidDismiss];
     XCTAssertEqual(mockDelegate.adHasFocusCallCount, 1);
     [HyBidInterruptionHandler.shared deactivateContext:HyBidAdContextVastPlayer];
+}
+
+#pragma mark - downsampledIconImageWithData (VMI-1805)
+
+- (NSData *)pngDataWithPixelSize:(CGSize)size {
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
+    CGContextRef context = CGBitmapContextCreate(NULL, size.width, size.height, 8, 0, colorSpace, kCGImageAlphaNone);
+    CGImageRef cgImage = CGBitmapContextCreateImage(context);
+    NSData *data = UIImagePNGRepresentation([UIImage imageWithCGImage:cgImage]);
+    CGImageRelease(cgImage);
+    CGContextRelease(context);
+    CGColorSpaceRelease(colorSpace);
+    return data;
+}
+
+- (void)test_downsampledIconImage_smallIcon_shouldKeepItsSize {
+    UIImage *image = [HyBidContentInfoView downsampledIconImageWithData:[self pngDataWithPixelSize:CGSizeMake(45, 45)]];
+
+    XCTAssertNotNil(image);
+    XCTAssertEqual(image.size.width * image.scale, 45);
+    XCTAssertEqual(image.size.height * image.scale, 45);
+}
+
+- (void)test_downsampledIconImage_largeIcon_shouldBeScaledDownKeepingAspectRatio {
+    UIImage *image = [HyBidContentInfoView downsampledIconImageWithData:[self pngDataWithPixelSize:CGSizeMake(2000, 1000)]];
+
+    XCTAssertNotNil(image);
+    XCTAssertEqual(image.size.width * image.scale, 360);
+    XCTAssertEqual(image.size.height * image.scale, 180);
+}
+
+- (void)test_downsampledIconImage_oversizedIcon_shouldBeRejected {
+    UIImage *image = [HyBidContentInfoView downsampledIconImageWithData:[self pngDataWithPixelSize:CGSizeMake(4097, 4097)]];
+
+    XCTAssertNil(image);
+}
+
+- (void)test_downsampledIconImage_invalidData_shouldReturnNil {
+    XCTAssertNil([HyBidContentInfoView downsampledIconImageWithData:[@"not an image" dataUsingEncoding:NSUTF8StringEncoding]]);
+    XCTAssertNil([HyBidContentInfoView downsampledIconImageWithData:[NSData data]]);
+}
+
+#pragma mark - didMoveToWindow (VMI-1805)
+
+- (void)test_didMoveToWindow_withoutWindow_shouldNotDownloadIcon {
+    HyBidContentInfoViewDownloadSpy *contentInfoView = [[HyBidContentInfoViewDownloadSpy alloc] init];
+    contentInfoView.icon = @"https://example.invalid/icon.png";
+    [contentInfoView didMoveToWindow];
+
+    XCTAssertEqual(contentInfoView.iconDownloadCount, 0);
+    XCTAssertFalse(contentInfoView.iconDownloadStarted);
+}
+
+- (void)test_didMoveToWindow_shouldDownloadIconOnlyOnce {
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    HyBidContentInfoViewDownloadSpy *contentInfoView = [[HyBidContentInfoViewDownloadSpy alloc] init];
+    contentInfoView.icon = @"https://example.invalid/icon.png";
+
+    [window addSubview:contentInfoView];
+    XCTAssertEqual(contentInfoView.iconDownloadCount, 1);
+
+    // Leaving the window (ad closed) must not start another download.
+    [contentInfoView removeFromSuperview];
+    XCTAssertEqual(contentInfoView.iconDownloadCount, 1);
+
+    // Neither must being shown again.
+    [window addSubview:contentInfoView];
+    XCTAssertEqual(contentInfoView.iconDownloadCount, 1);
 }
 
 @end

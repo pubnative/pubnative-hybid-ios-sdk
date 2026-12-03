@@ -217,8 +217,16 @@ static BOOL HyBidShouldApplyIPadOS26Insets(void) {
     }
 }
 
+- (void)setInert:(BOOL)inert {
+    _inert = inert;
+    // An empty mask stops the drawing only; hit testing ignores masks, so the countdown and its X still take the tap
+    self.layer.mask = inert ? [CALayer layer] : nil;
+    self.accessibilityElementsHidden = inert;
+}
+
 - (void)skipButtonTapped:(UIButton *)sender
 {
+    if (self.isInert) { return; }
     [self.delegate skipButtonTapped];
 }
 
@@ -449,7 +457,10 @@ static BOOL HyBidShouldApplyIPadOS26Insets(void) {
     [constraints addObjectsFromArray: [self getSkipOverlaySizeConstraints]];
     [constraints addObjectsFromArray: positionConstraints];
     
+    // Constraints don't keep their views alive: this block holds adView and the overlay until they're activated,
+    // and skips them if the overlay is no longer in adView (removed, or adView gone).
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (skipOverlayView.superview != adView) { return; }
         [NSLayoutConstraint activateConstraints: constraints];
     });
 }

@@ -11,4 +11,9 @@
 
 + (HyBidVASTMediaFile *)pick:(NSArray *)mediaFiles;
 
+/**
+ Whether any of the media files has a URL and a type this player can play. Unlike pick:, it does not depend on the network.
+ */
++ (BOOL)hasCompatibleMediaFile:(NSArray *)mediaFiles;
+
 @end

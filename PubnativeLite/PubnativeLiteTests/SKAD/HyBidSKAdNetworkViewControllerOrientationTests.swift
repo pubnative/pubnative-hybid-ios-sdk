@@ -87,7 +87,7 @@ final class HyBidSKAdNetworkViewControllerStoreKitParameterTests: XCTestCase {
         XCTAssertEqual(impression.timestamp, 1_746_439_962_277)
         XCTAssertEqual(impression.adImpressionIdentifier, "5626d1c8-6a1e-a5a7-2dd4-dbafe5e84e7a")
         XCTAssertEqual(impression.signature, "MDYCGQChayMNa14sQlWbBTny369LwifOR2edlnECGQCznqVt2COMaTbyepBE3EtjZDYonBOLR7s=")
-        XCTAssertTrue(HyBidSKAdNetworkViewController.canLoadStoreKitProductWithAAK(parameters: bridgedParameters))
+        XCTAssertTrue(HyBidStoreProductLoader.canLoadViaAAK(parameters: bridgedParameters))
         XCTAssertEqual(parameters[SKStoreProductParameterAdNetworkTimestamp] as? NSNumber, 1_746_439_962_421)
         XCTAssertEqual(parameters[SKStoreProductParameterAdNetworkNonce] as? NSUUID, NSUUID(uuidString: "d704f93f-f9c7-617d-a6a5-f43fc1bbdbea"))
         XCTAssertEqual(parameters[SKStoreProductParameterAdNetworkAttributionSignature] as? String, "MDYCGQChayMNa14sQlWbBTny369LwifOR2edlnECGQCznqVt2COMaTbyepBE3EtjZDYonBOLR7s=")
@@ -108,7 +108,7 @@ final class HyBidSKAdNetworkViewControllerStoreKitParameterTests: XCTestCase {
         let cleanedParameters = try XCTUnwrap(HyBidStoreKitUtils.cleanUpProductParams(objectiveCParameters))
         XCTAssertEqual(fidelities.count, 1)
         XCTAssertEqual(fidelity["fidelity"] as? NSNumber, 0)
-        XCTAssertTrue(HyBidSKAdNetworkViewController.canLoadStoreKitProductWithAAK(parameters: bridgedParameters))
+        XCTAssertTrue(HyBidStoreProductLoader.canLoadViaAAK(parameters: bridgedParameters))
         XCTAssertNil(cleanedParameters["fidelities"])
     }
 
@@ -271,7 +271,7 @@ final class HyBidSKAdNetworkViewControllerStoreKitParameterTests: XCTestCase {
         parameters["fidelities"] = NSMutableArray(object: fidelity)
         let bridgedParameters = try XCTUnwrap(parameters as? [String: Any])
 
-        XCTAssertFalse(HyBidSKAdNetworkViewController.canLoadStoreKitProductWithAAK(parameters: bridgedParameters))
+        XCTAssertFalse(HyBidStoreProductLoader.canLoadViaAAK(parameters: bridgedParameters))
     }
 
     private func makeRealWorldSKAdNetwork4Parameters() -> [String: Any] {
@@ -340,30 +340,139 @@ final class HyBidSKAdNetworkViewControllerPresentationTests: XCTestCase {
     private let sut = HyBidSKAdNetworkViewController.shared
 
     override func tearDown() async throws {
-        sut.resetStoreKitPresentationState()
-        sut.isStoreKitViewPresented = false
-        sut.skStoreProductViewController = nil
+        sut.presentationContext = nil
         sut.topViewControllerProvider = { UIApplication.shared.topViewController }
+        sut.productLoader = nil
         try await super.tearDown()
     }
 
-    func test_manualClickAfterAdCloseWithStuckPresentation_presentsOnTopViewController() {
+    func test_presentationRefusedByUIKit_doesNotBlockNextClick() throws {
+        // The spy never hands the controller to UIKit, so StoreKit ends up without a presentingViewController, as after a refused present
         let topViewController = PresentationSpyViewController()
         sut.topViewControllerProvider = { topViewController }
         let skVC = SKStoreProductViewController()
-        sut.skStoreProductViewController = skVC
 
-        attemptPresentation(isAutoStoreKitView: true, preferredPresenter: UIViewController())
+        try attemptPresentation(of: skVC, isAutoStoreKitView: true, preferredPresenter: UIViewController())
         XCTAssertEqual(topViewController.presentedViewControllers.count, 1, "a presenter outside the window must fall back to the top view controller")
+        XCTAssertNil(sut.presentationContext, "a refused presentation must clear the request")
 
-        attemptPresentation(isAutoStoreKitView: false, preferredPresenter: nil)
-        XCTAssertEqual(topViewController.presentedViewControllers.count, 1, "stuck presentation blocks the next click until the ad closes")
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
 
-        sut.resetStoreKitPresentationState()
-        attemptPresentation(isAutoStoreKitView: false, preferredPresenter: nil)
-
-        XCTAssertEqual(topViewController.presentedViewControllers.count, 2)
+        XCTAssertEqual(topViewController.presentedViewControllers.count, 2, "a refused presentation must not block the next click")
         XCTAssertTrue(topViewController.presentedViewControllers.last === skVC)
+    }
+
+    // A present UIKit deferred looks refused right after present(), but its completion still runs and the page shows
+    func test_deferredPresentCompletion_tracksShownPageAgain() throws {
+        let topViewController = PresentationSpyViewController()
+        sut.topViewControllerProvider = { topViewController }
+        let skVC = SKStoreProductViewController()
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+        XCTAssertNil(sut.presentationContext)
+
+        let overlay = OverlayFocusSpy()
+        HyBidInterruptionHandler.shared.overlappingElementDelegate = overlay
+        defer { HyBidInterruptionHandler.shared.overlappingElementDelegate = nil }
+        try XCTUnwrap(topViewController.presentCompletions.first)()
+
+        XCTAssertTrue(overlay.hasNoFocus, "the overlay must hide again for a page shown late")
+        XCTAssertTrue(sut.presentationContext?.viewController === skVC, "a shown page must be the current request")
+        XCTAssertTrue(sut.isStoreKitViewPresented)
+        sut.presentStoreKitView(productParameters: [SKStoreProductParameterITunesItemIdentifier: 1_506_188_465], adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: false, ad: try makeAd())
+        drainMainQueue()
+        XCTAssertTrue(sut.presentationContext?.viewController === skVC, "no other request may start while the page is shown")
+    }
+
+    // UIKit gives a child the transition coordinator of its container, so its present waits instead of being deferred and taken as refused.
+    // The hostless test runner never finishes an animated transition, so the present after it is covered with a fake coordinator below.
+    func test_presenterInContainerBeingPresented_waitsForTransition() throws {
+        let root = UIViewController()
+        let window = makeVisibleWindow(rootViewController: root)
+        defer { window.isHidden = true }
+        let presenter = UIViewController()
+        let container = UINavigationController(rootViewController: presenter)
+        container.modalPresentationStyle = .fullScreen
+        root.present(container, animated: true)
+        XCTAssertFalse(presenter.isBeingPresented, "only the container is being presented")
+        XCTAssertNotNil(presenter.transitionCoordinator)
+        sut.topViewControllerProvider = { presenter }
+        let skVC = SKStoreProductViewController()
+
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+
+        XCTAssertNil(skVC.presentingViewController)
+        XCTAssertTrue(sut.presentationContext?.viewController === skVC, "a present during the container's transition must wait, not be taken as refused")
+        XCTAssertEqual(sut.presentationContext?.state, .presenting)
+    }
+
+    func test_presenterInTransition_presentsWhenTransitionEnds() throws {
+        let topViewController = TransitioningPresentationSpyViewController()
+        let transition = TransitionCoordinatorStub()
+        topViewController.stubbedTransitionCoordinator = transition
+        sut.topViewControllerProvider = { topViewController }
+        let skVC = SKStoreProductViewController()
+
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+        XCTAssertTrue(topViewController.presentedViewControllers.isEmpty, "present must wait for the transition")
+        XCTAssertTrue(sut.presentationContext?.viewController === skVC)
+
+        topViewController.stubbedTransitionCoordinator = nil
+        transition.finish()
+
+        XCTAssertTrue(topViewController.presentedViewControllers.first === skVC)
+    }
+
+    func test_presenterReportingPresentedScreen_doesNotCallPresent() throws {
+        let topViewController = PresentationSpyViewController()
+        topViewController.screenOnTop = UIViewController()
+        sut.topViewControllerProvider = { topViewController }
+        let skVC = SKStoreProductViewController()
+
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+        XCTAssertTrue(topViewController.presentedViewControllers.isEmpty, "present must not be called while the presenter shows another screen")
+        XCTAssertNil(sut.presentationContext)
+
+        topViewController.screenOnTop = nil
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+
+        XCTAssertEqual(topViewController.presentedViewControllers.count, 1)
+        XCTAssertTrue(topViewController.presentedViewControllers.first === skVC)
+    }
+
+    func test_presenterAlreadyPresentingAnotherScreen_skipsStoreKitAndNextClickPresentsIt() throws {
+        let busyPresenter = UIViewController()
+        let busyWindow = makeVisibleWindow(rootViewController: busyPresenter)
+        defer { busyWindow.isHidden = true }
+        busyPresenter.present(UIViewController(), animated: false)
+        let skVC = SKStoreProductViewController()
+
+        sut.topViewControllerProvider = { busyPresenter }
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+        XCTAssertNil(skVC.presentingViewController, "StoreKit must not be presented over another screen")
+
+        let freePresenter = UIViewController()
+        let freeWindow = makeVisibleWindow(rootViewController: freePresenter)
+        defer { freeWindow.isHidden = true }
+        sut.topViewControllerProvider = { freePresenter }
+        try attemptPresentation(of: skVC, isAutoStoreKitView: false, preferredPresenter: nil)
+
+        XCTAssertTrue(skVC.presentingViewController === freePresenter)
+    }
+
+    func test_mraidInterstitialClose_cancelsPendingStoreKitPresentationOfItsAd() throws {
+        let ad = try makeAd()
+        let interstitialPresenter = try XCTUnwrap(PNLiteMRAIDInterstitialPresenter(ad: ad, withSkipOffset: 0))
+        try assertAdCloseCancelsPendingStoreKitPresentation(of: ad) {
+            interstitialPresenter.perform(#selector(HyBidMRAIDViewDelegate.mraidViewDidClose(_:)), with: nil)
+        }
+    }
+
+    func test_mraidRewardedClose_cancelsPendingStoreKitPresentationOfItsAd() throws {
+        let ad = try makeAd()
+        let rewardedPresenter = try XCTUnwrap(HyBidMRAIDRewardedPresenter(ad: ad, withSkipOffset: 0))
+        try assertAdCloseCancelsPendingStoreKitPresentation(of: ad) {
+            rewardedPresenter.perform(#selector(HyBidMRAIDViewDelegate.mraidViewDidClose(_:)), with: nil)
+        }
     }
 
     func test_presentStoreKitView_withPresenterInWindow_presentsOnIt() throws {
@@ -373,6 +482,10 @@ final class HyBidSKAdNetworkViewControllerPresentationTests: XCTestCase {
         window.isHidden = false
         let topViewController = PresentationSpyViewController()
         sut.topViewControllerProvider = { topViewController }
+        // Loads complete at once, so the test doesn't wait on the App Store
+        sut.productLoader = { _, parameters, completion in
+            completion(HyBidStoreProductLegacyLoadingContext(parameters: parameters), nil)
+        }
         let ad = try XCTUnwrap(HyBidAd(data: HyBidAdModel(), withZoneID: "test-zone"))
 
         sut.presentStoreKitView(productParameters: [SKStoreProductParameterITunesItemIdentifier: 1_506_188_465],
@@ -380,19 +493,104 @@ final class HyBidSKAdNetworkViewControllerPresentationTests: XCTestCase {
                                 isAutoStoreKitView: true,
                                 ad: ad,
                                 rootViewController: presenter)
+        drainMainQueue()
 
-        let presented = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !presenter.presentedViewControllers.isEmpty }, object: nil)
-        wait(for: [presented], timeout: 10)
         XCTAssertTrue(presenter.presentedViewControllers.first is SKStoreProductViewController)
         XCTAssertTrue(topViewController.presentedViewControllers.isEmpty)
         window.isHidden = true
     }
 
-    private func attemptPresentation(isAutoStoreKitView: Bool, preferredPresenter: UIViewController?) {
-        sut.presentStoreKitViewOnTopViewController(handlerController: sut, adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: isAutoStoreKitView, preferredPresenter: preferredPresenter)
+    func test_presentStoreKitView_withDetachedPresenterInWindow_presentsOnHostingViewController() throws {
+        let container = PresentationSpyViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = container
+        window.isHidden = false
+        // Same as the VAST player: its view is embedded without view controller containment.
+        let detachedPresenter = PresentationSpyViewController()
+        let playerContainerView = UIView()
+        container.view.addSubview(playerContainerView)
+        playerContainerView.addSubview(detachedPresenter.view)
+        let topViewController = PresentationSpyViewController()
+        sut.topViewControllerProvider = { topViewController }
+        let skVC = SKStoreProductViewController()
+
+        try attemptPresentation(of: skVC, isAutoStoreKitView: true, preferredPresenter: detachedPresenter)
+
+        XCTAssertNotNil(detachedPresenter.view.window)
+        XCTAssertTrue(detachedPresenter.presentedViewControllers.isEmpty)
+        XCTAssertTrue(container.presentedViewControllers.first === skVC)
+        XCTAssertTrue(topViewController.presentedViewControllers.isEmpty)
+        window.isHidden = true
+    }
+
+    func test_presentStoreKitView_withChildPresenterInWindow_presentsOnIt() throws {
+        let container = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = container
+        window.isHidden = false
+        let childPresenter = PresentationSpyViewController()
+        container.addChild(childPresenter)
+        container.view.addSubview(childPresenter.view)
+        childPresenter.didMove(toParent: container)
+        let topViewController = PresentationSpyViewController()
+        sut.topViewControllerProvider = { topViewController }
+        let skVC = SKStoreProductViewController()
+
+        try attemptPresentation(of: skVC, isAutoStoreKitView: true, preferredPresenter: childPresenter)
+
+        XCTAssertTrue(childPresenter.presentedViewControllers.first === skVC)
+        XCTAssertTrue(topViewController.presentedViewControllers.isEmpty)
+        window.isHidden = true
+    }
+
+    private func assertAdCloseCancelsPendingStoreKitPresentation(of ad: HyBidAd, closeAd: () -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+        let topViewController = PresentationSpyViewController()
+        sut.topViewControllerProvider = { topViewController }
+        // Loads complete at once
+        sut.productLoader = { _, parameters, completion in
+            completion(HyBidStoreProductLegacyLoadingContext(parameters: parameters), nil)
+        }
+        // The present is queued, UIKit hasn't accepted it yet
+        let pendingContext = HyBidStoreProductPresentationContext(ad: ad, adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: false, preferredPresenter: nil, viewController: SKStoreProductViewController())
+        pendingContext.state = .presenting
+        sut.presentationContext = pendingContext
+
+        sut.presentStoreKitView(productParameters: [SKStoreProductParameterITunesItemIdentifier: 1_506_188_465], adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: false, ad: try makeAd())
+        drainMainQueue()
+        XCTAssertTrue(topViewController.presentedViewControllers.isEmpty, "a presentation in progress blocks the next click", file: file, line: line)
+
+        closeAd()
+        sut.presentStoreKitView(productParameters: [SKStoreProductParameterITunesItemIdentifier: 1_506_188_465], adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: false, ad: try makeAd())
+        drainMainQueue()
+
+        XCTAssertEqual(topViewController.presentedViewControllers.count, 1, "closing the ad must clear the presentation state", file: file, line: line)
+    }
+
+    private func makeVisibleWindow(rootViewController: UIViewController) -> UIWindow {
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = rootViewController
+        window.isHidden = false
+        return window
+    }
+
+    private func makeAd() throws -> HyBidAd {
+        try XCTUnwrap(HyBidAd(data: HyBidAdModel(), withZoneID: "test-zone"))
+    }
+
+    // Presents a loaded page as the current request
+    private func attemptPresentation(of skVC: SKStoreProductViewController, isAutoStoreKitView: Bool, preferredPresenter: UIViewController?) throws {
+        let context = HyBidStoreProductPresentationContext(ad: try makeAd(), adFormat: AdFormat.FULLSCREEN, isAutoStoreKitView: isAutoStoreKitView, preferredPresenter: preferredPresenter, viewController: skVC)
+        context.loadingContext = HyBidStoreProductLegacyLoadingContext(parameters: [SKStoreProductParameterITunesItemIdentifier: 1_506_188_465])
+        sut.presentationContext = context
+        sut.presentStoreKitViewOnTopViewController(context)
+        drainMainQueue()
+    }
+
+    // Two hops: a request block and the present block it schedules both run
+    private func drainMainQueue() {
         let drained = expectation(description: "main queue drained")
-        DispatchQueue.main.async { drained.fulfill() }
-        wait(for: [drained], timeout: 1.0)
+        DispatchQueue.main.async { DispatchQueue.main.async { drained.fulfill() } }
+        wait(for: [drained], timeout: 30)
     }
 }
 
@@ -420,10 +618,63 @@ private class RecursiveOrientationNavController: UINavigationController {
     }
 }
 
-private class PresentationSpyViewController: UIViewController {
+private final class OverlayFocusSpy: NSObject, HyBidInterruptionDelegate {
+    private(set) var hasNoFocus = false
+
+    func productViewControllerWillShow() { hasNoFocus = true }
+    func productViewControllerDidFinish() { hasNoFocus = false }
+}
+
+private final class TransitioningPresentationSpyViewController: PresentationSpyViewController {
+    var stubbedTransitionCoordinator: UIViewControllerTransitionCoordinator?
+    override var transitionCoordinator: UIViewControllerTransitionCoordinator? { stubbedTransitionCoordinator }
+}
+
+// A transition in progress until finish() runs the completions queued on it
+private final class TransitionCoordinatorStub: NSObject, UIViewControllerTransitionCoordinator {
+    private var completions: [(UIViewControllerTransitionCoordinatorContext) -> Void] = []
+
+    func finish() {
+        completions.forEach { $0(self) }
+        completions.removeAll()
+    }
+
+    func animate(alongsideTransition animation: ((UIViewControllerTransitionCoordinatorContext) -> Void)?, completion: ((UIViewControllerTransitionCoordinatorContext) -> Void)? = nil) -> Bool {
+        completion.map { completions.append($0) }
+        return true
+    }
+    func animateAlongsideTransition(in view: UIView?, animation: ((UIViewControllerTransitionCoordinatorContext) -> Void)?, completion: ((UIViewControllerTransitionCoordinatorContext) -> Void)? = nil) -> Bool {
+        animate(alongsideTransition: animation, completion: completion)
+    }
+    func notifyWhenInteractionEnds(_ handler: @escaping (UIViewControllerTransitionCoordinatorContext) -> Void) {}
+    func notifyWhenInteractionChanges(_ handler: @escaping (UIViewControllerTransitionCoordinatorContext) -> Void) {}
+
+    var isAnimated: Bool { true }
+    var presentationStyle: UIModalPresentationStyle { .fullScreen }
+    var initiallyInteractive: Bool { false }
+    var isInterruptible: Bool { false }
+    var isInteractive: Bool { false }
+    var isCancelled: Bool { false }
+    var transitionDuration: TimeInterval { 0.3 }
+    var percentComplete: CGFloat { 0 }
+    var completionVelocity: CGFloat { 1 }
+    var completionCurve: UIView.AnimationCurve { .easeInOut }
+    func viewController(forKey key: UITransitionContextViewControllerKey) -> UIViewController? { nil }
+    func view(forKey key: UITransitionContextViewKey) -> UIView? { nil }
+    var containerView: UIView { UIView() }
+    var targetTransform: CGAffineTransform { .identity }
+}
+
+class PresentationSpyViewController: UIViewController {
     private(set) var presentedViewControllers: [UIViewController] = []
+    // Kept, not called: a test calls one to act as a present UIKit deferred
+    private(set) var presentCompletions: [() -> Void] = []
+    var screenOnTop: UIViewController?
+
+    override var presentedViewController: UIViewController? { screenOnTop }
 
     override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
         presentedViewControllers.append(viewControllerToPresent)
+        presentCompletions.append(completion ?? {})
     }
 }

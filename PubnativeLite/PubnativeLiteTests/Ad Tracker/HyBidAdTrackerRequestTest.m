@@ -379,6 +379,133 @@
     XCTAssertEqualObjects(reported, expected);
 }
 
+// VMI-1796: SKOverlay reaches the custom end card before AutoStoreKit. AutoStoreKit must still report.
+- (void)test_skOverlayCustomEndCardThenStorekitCustomEndCard_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+        [tracker trackSKOverlayAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+        [tracker trackStorekitAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK,
+                                      HyBidReportingEventType.STOREKIT_AUTOMATIC_CUSTOM_ENDCARD_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: AutoStoreKit reaches the custom end card before SKOverlay. SKOverlay must still report.
+- (void)test_storekitCustomEndCardThenSKOverlayCustomEndCard_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackStorekitAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+        [tracker trackSKOverlayAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.STOREKIT_AUTOMATIC_CUSTOM_ENDCARD_CLICK,
+                                      HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CUSTOM_ENDCARD_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: SKOverlay presents over the video, then AutoStoreKit reaches the custom end card
+// before SKOverlay does. Each mechanism reports once.
+- (void)test_skOverlayVideoThenStorekitCustomEndCardThenSKOverlayCustomEndCard_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+        [tracker trackStorekitAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+        [tracker trackSKOverlayAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK,
+                                      HyBidReportingEventType.STOREKIT_AUTOMATIC_CUSTOM_ENDCARD_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: no end card, SKOverlay presents over the video before AutoStoreKit. AutoStoreKit must still report.
+- (void)test_skOverlayVideoThenStorekitVideo_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+        [tracker trackStorekitAutomaticClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK,
+                                      HyBidReportingEventType.STOREKIT_AUTOMATIC_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: AutoStoreKit reaches the default end card before SKOverlay. SKOverlay must still report.
+- (void)test_storekitDefaultEndCardThenSKOverlayDefaultEndCard_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackStorekitAutomaticDefaultEndCardClickWithAdFormat:@"fullscreen"];
+        [tracker trackSKOverlayAutomaticDefaultEndCardClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.STOREKIT_AUTOMATIC_DEFAULT_ENDCARD_CLICK,
+                                      HyBidReportingEventType.SKOVERLAY_AUTOMATIC_DEFAULT_ENDCARD_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: no end card, AutoStoreKit presents over the video before SKOverlay. SKOverlay must still report.
+- (void)test_storekitVideoThenSKOverlayVideo_reportsOneSDKEventPerMechanism
+{
+    NSArray<NSString *> *reported = [self automaticClickEventTypesReportedBy:^(HyBidAdTracker *tracker) {
+        [tracker trackStorekitAutomaticClickWithAdFormat:@"fullscreen"];
+        [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+    }];
+
+    NSArray<NSString *> *expected = @[HyBidReportingEventType.STOREKIT_AUTOMATIC_CLICK,
+                                      HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK];
+    XCTAssertEqualObjects(reported, expected);
+}
+
+// VMI-1796: both mechanisms on the video still send the shared click URL only once.
+- (void)test_skOverlayVideoThenStorekitVideo_sendsClickURLOnce
+{
+    HyBidAdTrackerRequest *mockRequest = mock([HyBidAdTrackerRequest class]);
+    NSString *clickURL = @"https://example.com/click";
+    HyBidAdTracker *tracker = [[HyBidAdTracker alloc] initWithAdTrackerRequest:mockRequest
+                                                            withImpressionURLs:@[]
+                                               withCustomEndcardImpressionURLs:@[]
+                                                                 withClickURLs:@[[self dataModelWithURL:clickURL]]
+                                                    withCustomEndcardClickURLs:@[]
+                                                         withCustomCTATracking:nil];
+
+    [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+    [tracker trackStorekitAutomaticClickWithAdFormat:@"fullscreen"];
+
+    [verifyCount(mockRequest, times(1)) trackAdWithDelegate:tracker
+                                                    withURL:clickURL
+                                           withTrackingType:PNLiteAdTrackerClick];
+}
+
+// VMI-1796: both mechanisms on the custom end card still send the shared click URL and the
+// custom end card click URL only once each.
+- (void)test_skOverlayCustomEndCardThenStorekitCustomEndCard_sendsClickURLsOnce
+{
+    HyBidAdTrackerRequest *mockRequest = mock([HyBidAdTrackerRequest class]);
+    NSString *clickURL = @"https://example.com/click";
+    NSString *customEndCardClickURL = @"https://example.com/custom_endcard_click";
+    HyBidAdTracker *tracker = [[HyBidAdTracker alloc] initWithAdTrackerRequest:mockRequest
+                                                            withImpressionURLs:@[]
+                                               withCustomEndcardImpressionURLs:@[]
+                                                                 withClickURLs:@[[self dataModelWithURL:clickURL]]
+                                                    withCustomEndcardClickURLs:@[[self dataModelWithURL:customEndCardClickURL]]
+                                                         withCustomCTATracking:nil];
+
+    [tracker trackSKOverlayAutomaticClickWithAdFormat:@"fullscreen"];
+    [tracker trackSKOverlayAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+    [tracker trackStorekitAutomaticCustomEndCardClickWithAdFormat:@"fullscreen"];
+
+    [verifyCount(mockRequest, times(1)) trackAdWithDelegate:tracker
+                                                    withURL:clickURL
+                                           withTrackingType:PNLiteAdTrackerClick];
+    [verifyCount(mockRequest, times(1)) trackAdWithDelegate:tracker
+                                                    withURL:customEndCardClickURL
+                                           withTrackingType:HyBidReportingEventType.CUSTOM_ENDCARD_CLICK];
+}
+
 // VMI-1735: the SDK event latch must not touch the ad-server click beacons. After the video
 // surface reported, the custom end card still sends its own declared click URL.
 - (void)test_skOverlayAutomaticClick_videoThenCustomEndCard_stillSendsCustomEndCardClickURL

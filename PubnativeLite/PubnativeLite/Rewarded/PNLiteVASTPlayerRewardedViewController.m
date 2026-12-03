@@ -6,7 +6,7 @@
 
 #import "PNLiteVASTPlayerRewardedViewController.h"
 #import "PNLiteVASTPlayerViewController.h"
-#import "HyBidVideoAdCache.h"
+#import "HyBidRewardedPresenter+Internal.h"
 #import "HyBidVideoAdCacheItem.h"
 #import "HyBidSKAdNetworkParameter.h"
 
@@ -18,6 +18,13 @@
 @property (nonatomic, strong) HyBidAd *adModel;
 @property (nonatomic, strong) HyBidSkAdNetworkModel *skAdModel;
 @property (nonatomic, strong) HyBidVideoAdCacheItem *videoAdCacheItem;
+// Set before the ad dismisses itself, so a dismissal without it is one the app made (VMI-1946)
+@property (nonatomic, assign) BOOL isClosingFromAd;
+// The ad was on screen at least once. UIKit can take the player off together with the app's screen it was presented on
+// before it ever appeared (the app dismisses that screen while the present is queued, VMI-1995). That is not a dismiss of
+// a shown ad, and the player hasn't started, so it is not stopped either: viewDidDisappear shows the ad again on the
+// screen that is on top now (or fails there, e.g. over another VAST ad).
+@property (nonatomic, assign) BOOL hasAppeared;
 
 @end
 
@@ -51,11 +58,31 @@
 }
 
 - (void)viewDidAppear:(BOOL)animated {
-    [self.player play];
+    [super viewDidAppear:animated];
+    self.hasAppeared = YES;
+    [self.player hostViewControllerDidAppear:self];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
-    [self.player stop];
+    [super viewDidDisappear:animated];
+    BOOL isDismissedByApp = self.isBeingDismissed && !self.isClosingFromAd;
+    if (isDismissedByApp && !self.hasAppeared) { [self.presenter show]; return; }
+    [self.player hostViewControllerDidDisappear:self];
+    if (isDismissedByApp) {
+        // The app removed the ad without its close button, so the ad only learns about it here, without a reward (VMI-1825 for MRAID)
+        if ([self.presenter.delegate respondsToSelector:@selector(rewardedPresenterDidDismissWithoutReward:)]) {
+            [(id<HyBidRewardedPresenterInternalDelegate>)self.presenter.delegate rewardedPresenterDidDismissWithoutReward:self.presenter];
+        } else {
+            [self.presenter.delegate rewardedPresenterDidDismiss:self.presenter];
+        }
+    }
+}
+
+// The app presents its own screens (consent, login, in-app message) on the view controller on top, which is this one
+- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    void (^completionForPlayer)(void) = [self.player hostViewController:self willPresentViewController:viewControllerToPresent completion:completion];
+    [super presentViewController:viewControllerToPresent animated:flag completion:completionForPlayer ?: completion];
+    [self.player hostViewController:self didAskToPresentViewController:viewControllerToPresent];
 }
 
 - (void)loadFullScreenPlayerWithPresenter:(HyBidRewardedPresenter *)rewardedPresenter withAd:(HyBidAd *)ad {
@@ -66,27 +93,14 @@
     self.player = [[PNLiteVASTPlayerViewController alloc] initPlayerWithAdModel:self.adModel withAdFormat:HyBidAdFormatRewarded];
     self.player.delegate = self;
     self.player.closeOnFinish = self.closeOnFinish;
-    NSString *vast = self.adModel.isUsingOpenRTB
-    ? self.adModel.openRtbVast
-    : self.adModel.vast;
-    if (self.adModel.zoneID != nil && self.adModel.zoneID.length > 0) {
-        self.videoAdCacheItem = [[HyBidVideoAdCache sharedInstance] retrieveVideoAdCacheItemFromCacheWithZoneID:self.adModel.zoneID];
-        if (!self.videoAdCacheItem) {
-            [self.player loadWithVastString:vast];
-        } else {
-            [self.player loadWithVideoAdCacheItem:self.videoAdCacheItem];
-        }
-    } else {
-        [self.player loadWithVastString:vast];
-    }
+    self.videoAdCacheItem = [self.player loadAdModel];
 }
 
 #pragma mark PNLiteVASTPlayerViewControllerDelegate
 
 - (void)vastPlayerDidFinishLoading:(PNLiteVASTPlayerViewController *)vastPlayer {
     self.player = vastPlayer;
-    self.player.view.frame = self.playerContainer.bounds;
-    [self.playerContainer addSubview:self.player.view];
+    [self.player embedInParentViewController:self containerView:self.playerContainer];
     self.presenter.customCTADelegate = self.player.customCTADelegate;
     self.presenter.skOverlayDelegate = self.player.skOverlayDelegate;
     [self.presenter.delegate rewardedPresenterDidLoad:self.presenter viewController:self];
@@ -105,9 +119,8 @@
 }
 
 - (void)vastPlayerDidComplete:(PNLiteVASTPlayerViewController *)vastPlayer {
-    if (self.closeOnFinish) {
-        [self.presenter hideFromViewController:self];
-    }
+    // With close on finish the player closes the ad right after this, through vastPlayerDidClose. That close waits
+    // while an SKOverlay opens, so the ad must not leave the screen here (VMI-1930)
     [self.presenter.delegate rewardedPresenterDidFinish:self.presenter];
 }
 
@@ -129,6 +142,7 @@
 }
 
 - (void)vastPlayerDidClose:(PNLiteVASTPlayerViewController *)vastPlayer {
+    self.isClosingFromAd = YES;
     [self.presenter hideFromViewController:self];
     [self.presenter.delegate rewardedPresenterDidDismiss:self.presenter];
 }

@@ -41,7 +41,6 @@ public class HyBidCustomCTAView: UIView {
     private var topViewController: UIViewController?
     private weak var delayTimer: Timer?
     private var remainingSecondsToShow = 0
-    private var iconURL: URL?
     private var isIconError = false
     private weak var delegate: HyBidCustomCTAViewDelegate?
     private var isCustomCTAAdded = false
@@ -64,8 +63,7 @@ public class HyBidCustomCTAView: UIView {
         self.topViewController = viewController
         self.delegate = delegate
         self.adFormat = adFormat
-        guard self.isCustomCTAValidToShow(ad: ad) else { return }
-        self.iconURL = URL(string: ad.customCtaIconURL)
+        guard self.isCustomCTAValidToShow(ad: ad), let iconURL = URL(string: ad.customCtaIconURL) else { return }
         self.remainingSecondsToShow = self.getSecondsDelay(ad: ad)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -73,7 +71,7 @@ public class HyBidCustomCTAView: UIView {
             self.setUpUI()
         }
         
-        self.setIconImage { [weak self] result in
+        self.setIconImage(from: iconURL) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let icon):
@@ -311,16 +309,15 @@ extension HyBidCustomCTAView {
 //MARK: - Custom CTA data
 extension HyBidCustomCTAView {
     
-    private func setIconImage(completion: @escaping (Result<UIImage, Error>) -> ()) {
-        DispatchQueue.global().async { [weak self] in
-            do {
-                guard let url = self?.iconURL else { throw NSError.hyBidInvalidCustomCTAIconUrl() }
-                let data = try Data(contentsOf: url)
-                guard let icon = UIImage(data: data) else { throw NSError.hyBidInvalidCustomCTAIconUrl() }
-                completion(.success(icon))
-            } catch {
-                completion(.failure(error))
+    // The icon comes from the ad response: download it with a byte limit and decode it to display size (VMI-1805).
+    private func setIconImage(from url: URL, completion: @escaping (Result<UIImage, Error>) -> ()) {
+        let maximumPixelSize = CGFloat(self.customCTAHeight) * 3
+        HyBidImageLoader.loadImage(from: url, maximumByteCount: HyBidImageLoader.iconMaximumByteCount, maximumPixelSize: maximumPixelSize) { icon, error in
+            guard let icon else {
+                completion(.failure(error ?? NSError.hyBidInvalidCustomCTAIconUrl()))
+                return
             }
+            completion(.success(icon))
         }
     }
 }

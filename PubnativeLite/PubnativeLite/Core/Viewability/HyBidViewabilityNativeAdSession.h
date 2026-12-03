@@ -10,6 +10,7 @@
 @interface HyBidViewabilityNativeAdSession : HyBidViewabilityAdSession
 
 - (HyBidOMIDAdSessionWrapper*) createOMIDAdSessionforNative:(UIView *)view withScript:(NSMutableArray *)scripts;
+- (void)updateMainAdView:(UIView *)view forOMIDAdSession:(HyBidOMIDAdSessionWrapper *)omidAdSessionWrapper;
 
 @end
 

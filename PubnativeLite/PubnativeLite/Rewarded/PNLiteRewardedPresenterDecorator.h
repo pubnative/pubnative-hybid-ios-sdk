@@ -4,10 +4,10 @@
 // https://github.com/pubnative/pubnative-hybid-ios-sdk/blob/main/LICENSE
 //
 
-#import "HyBidRewardedPresenter.h"
+#import "HyBidRewardedPresenter+Internal.h"
 #import "HyBidAdTracker.h"
 
-@interface PNLiteRewardedPresenterDecorator : HyBidRewardedPresenter <HyBidRewardedPresenterDelegate>
+@interface PNLiteRewardedPresenterDecorator : HyBidRewardedPresenter <HyBidRewardedPresenterInternalDelegate>
 
 - (instancetype)initWithRewardedPresenter:(HyBidRewardedPresenter *)rewardedPresenter
                                 withAdTracker:(HyBidAdTracker *)adTracker

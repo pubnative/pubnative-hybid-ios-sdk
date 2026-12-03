@@ -20,6 +20,7 @@
 #import "HyBidStoreKitUtils.h"
 #import "HyBidDeeplinkHandler.h"
 #import "PNLiteData.h"
+#import "HyBidNativeAd+Internal.h"
 
 #if __has_include(<HyBid/HyBid-Swift.h>)
     #import <UIKit/UIKit.h>
@@ -42,7 +43,8 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 @property (nonatomic, strong) UIImageView *bannerImageView;
 @property (nonatomic, weak) NSObject<HyBidNativeAdDelegate> *delegate;
 @property (nonatomic, weak) NSObject<HyBidNativeAdFetchDelegate> *fetchDelegate;
-@property (nonatomic, assign) BOOL isImpressionConfirmed;
+@property (atomic, assign) BOOL isImpressionConfirmed;
+@property (nonatomic, weak) UIView *impressionView;
 @property (nonatomic, assign) NSInteger remainingFetchableAssets;
 @property (nonatomic, strong) HyBidNativeAdRenderer *renderer;
 @property (nonatomic, strong) NSMutableDictionary *sessionReportingProperties;
@@ -52,7 +54,10 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 
 @implementation HyBidNativeAd
 
+@synthesize contentInfo = _contentInfo;
+
 - (void)dealloc {
+    [HyBidNativeAd stopOMIDAdSession:_omidAdSession withViewabilityAdSession:_viewabilityAdSession];
     self.ad = nil;
     self.renderer = nil;
     self.trackingExtras = nil;
@@ -80,6 +85,7 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
         [[HyBidInterruptionHandler shared] activateContext:HyBidAdContextNativeAd with:self];
         self.aakCustomClickAd = [[HyBidAdAttributionCustomClickAdsWrapper alloc] initWithAd:self.ad
                                                                                    adFormat:HyBidReportingAdFormat.NATIVE];
+        self.viewabilityAdSession = [HyBidViewabilityNativeAdSession sharedInstance];
     }
     return self;
 }
@@ -229,11 +235,11 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 }
 
 - (HyBidContentInfoView *)contentInfo {
-    HyBidContentInfoView *result = nil;
-    if (self.ad) {
-        result = self.ad.contentInfo;
+    if (!_contentInfo && self.ad) {
+        _contentInfo = self.ad.contentInfo;
+        [self addContentInfoObstructionToOMIDAdSession:self.omidAdSession];
     }
-    return result;
+    return _contentInfo;
 }
 
 - (HyBidSkAdNetworkModel *)skAdNetworkModel {
@@ -260,8 +266,9 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
     if (impressionCounter != nil) {
         [reportingDictionary setObject:impressionCounter forKey:HyBidReportingCommon.IMPRESSION_SESSION_COUNT];
     }
-    if ([[NSUserDefaults standardUserDefaults] stringForKey: HyBidReportingCommon.SESSION_DURATION] != nil){
-        [reportingDictionary setObject: [[NSUserDefaults standardUserDefaults] stringForKey: HyBidReportingCommon.SESSION_DURATION] forKey: HyBidReportingCommon.SESSION_DURATION];
+    NSString *sessionDuration = [[NSUserDefaults standardUserDefaults] stringForKey:HyBidReportingCommon.SESSION_DURATION];
+    if (sessionDuration != nil) {
+        [reportingDictionary setObject:sessionDuration forKey:HyBidReportingCommon.SESSION_DURATION];
     }
     if ([[HyBidSessionManager sharedInstance] getAgeOfApp] != nil){
         [reportingDictionary setObject:[[HyBidSessionManager sharedInstance] getAgeOfApp] forKey: HyBidReportingCommon.AGE_OF_APP];
@@ -297,33 +304,55 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 - (void)startTrackingImpressionWithView:(UIView *)view {
     if (!view) {
         [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ad view is nil, cannot start tracking."];
-    } else if (self.isImpressionConfirmed) {
-        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Impression is already confirmed, dropping impression tracking."];
-    } else {
-        if(!self.impressionTracker) {
-            self.impressionTracker = [[PNLiteImpressionTracker alloc] init];
-            self.impressionTracker.visibilityTracker.visibilityDelegate = self;
-            [self.impressionTracker determineViewbilityRemoteConfig:self.ad];
-            self.impressionTracker.delegate = self;
-        }
-        [[HyBidSessionManager sharedInstance] sessionDurationWithZoneID:self.ad.zoneID];
-        
-        if(self.sessionReportingProperties && [HyBidSDKConfig sharedConfig].reporting){
-            [self addSessionReportingProperties:self.sessionReportingProperties];
-            [self reportEvent:HyBidReportingEventType.SESSION_REPORT_INFO withProperties:self.sessionReportingProperties];
-        }
-        
-        [self.impressionTracker addView:view];
-        
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140500
-        [[HyBidAdImpression sharedInstance] startSKANImpressionForAd:self.ad];
-#endif
-        
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170400
-        [[HyBidAdImpression sharedInstance] startAAKImpressionForAd:self.ad adFormat:HyBidReportingAdFormat.NATIVE];
-#endif
-        
+        return;
     }
+
+    PNLiteImpressionTracker *replacedTracker = nil;
+    PNLiteImpressionTracker *impressionTracker = nil;
+    // Same lock as impressionDetectedWithView:. A late report from an earlier tracker sees either the state before
+    // this call, or the new tracker with its OM session, never the tracker without the session.
+    @synchronized (self) {
+        if (self.isImpressionConfirmed) {
+            [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Impression is already confirmed, dropping impression tracking."];
+            // Keep measuring the counted impression in the new view, without a session that would never get one.
+            [self moveOMIDAdSessionToView:view];
+        } else {
+            // The ad moved to another view (cell reuse, re-render): count the impression only on the view that shows it now.
+            if (self.impressionTracker && self.impressionView != view) {
+                replacedTracker = self.impressionTracker;
+                self.impressionTracker = nil;
+            }
+            if (!self.impressionTracker) {
+                PNLiteImpressionTracker *newTracker = [[PNLiteImpressionTracker alloc] init];
+                newTracker.visibilityTracker.visibilityDelegate = self;
+                [newTracker determineViewbilityRemoteConfig:self.ad];
+                newTracker.delegate = self;
+                self.impressionTracker = newTracker;
+            }
+            self.impressionView = view;
+            [self startOMIDAdSessionWithView:view];
+            impressionTracker = self.impressionTracker;
+        }
+    }
+    replacedTracker.delegate = nil;
+    [replacedTracker clear];
+    [impressionTracker addView:view];
+
+    // Every bind, also after the impression: stopTracking ends SKAN/AAK, so a re-shown ad needs them started again.
+    [[HyBidSessionManager sharedInstance] sessionDurationWithZoneID:self.ad.zoneID];
+
+    if(self.sessionReportingProperties && [HyBidSDKConfig sharedConfig].reporting){
+        [self addSessionReportingProperties:self.sessionReportingProperties];
+        [self reportEvent:HyBidReportingEventType.SESSION_REPORT_INFO withProperties:self.sessionReportingProperties];
+    }
+
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140500
+    [[HyBidAdImpression sharedInstance] startSKANImpressionForAd:self.ad];
+#endif
+
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170400
+    [[HyBidAdImpression sharedInstance] startAAKImpressionForAd:self.ad adFormat:HyBidReportingAdFormat.NATIVE];
+#endif
 }
 
 - (void)startTrackingClicksWithView:(UIView*)view withClickableViews:(NSArray*)clickableViews {
@@ -334,8 +363,8 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
     } else {
         [self stopTrackingClicks];
         self.clickableViews = [clickableViews mutableCopy];
-        if (!self.clickableViews) {
-            self.clickableViews = [NSArray arrayWithObjects:view, nil];
+        if (!self.clickableViews && view) {
+            self.clickableViews = @[view];
         }
         self.tapRecognizers = [NSMutableArray arrayWithCapacity:self.clickableViews.count];
         for (UIView *clickableView in self.clickableViews) {
@@ -356,9 +385,16 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 }
 
 - (void)stopTrackingImpression {
-    [self.impressionTracker clear];
-    self.impressionTracker = nil;
-    
+    // The tracker reports outside its own lock, so a view it picked up just before this stop can still arrive after
+    // it. Dropping the tracker under the impression's lock makes that late impression a no-op, like the OM session.
+    PNLiteImpressionTracker *impressionTracker;
+    @synchronized (self) {
+        impressionTracker = self.impressionTracker;
+        self.impressionTracker = nil;
+        [self stopOMIDAdSession];
+    }
+    [impressionTracker clear];
+
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140500
     [[HyBidAdImpression sharedInstance] endSKANImpressionForAd:self.ad];
 #endif
@@ -367,6 +403,57 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
     [[HyBidAdImpression sharedInstance] endAAKImpressionForAd:self.ad adFormat:HyBidReportingAdFormat.NATIVE];
 #endif
     
+}
+
+- (void)startOMIDAdSessionWithView:(UIView *)view {
+    if (self.omidAdSession) {
+        [self moveOMIDAdSessionToView:view];
+        return;
+    }
+
+    HyBidOMIDAdSessionWrapper *omidAdSession = [self.viewabilityAdSession createOMIDAdSessionforNative:view withScript:[NSMutableArray arrayWithArray:self.omidVerificationScriptResources ?: @[]]];
+    if (!omidAdSession) return;
+
+    [self addContentInfoObstructionToOMIDAdSession:omidAdSession];
+    [self.viewabilityAdSession startOMIDAdSession:omidAdSession];
+    [self.viewabilityAdSession fireOMIDAdLoadEvent:omidAdSession];
+    self.omidAdSession = omidAdSession;
+}
+
+- (void)addContentInfoObstructionToOMIDAdSession:(HyBidOMIDAdSessionWrapper *)omidAdSession {
+    if (!_contentInfo || !omidAdSession) return;
+
+    [self.viewabilityAdSession addFriendlyObstruction:_contentInfo
+                                      toOMIDAdSession:omidAdSession
+                                           withReason:@"This view is related to Content Info"
+                                       isInterstitial:NO];
+}
+
+// A publisher may track the same ad in another view (cell reuse, re-render) without stopping first.
+- (void)moveOMIDAdSessionToView:(UIView *)view {
+    if (!self.omidAdSession) return;
+
+    [self.viewabilityAdSession updateMainAdView:view forOMIDAdSession:self.omidAdSession];
+}
+
++ (void)stopOMIDAdSession:(HyBidOMIDAdSessionWrapper *)omidAdSession withViewabilityAdSession:(HyBidViewabilityNativeAdSession *)viewabilityAdSession {
+    if (!omidAdSession) return;
+
+    // OM SDK calls must run on main. Queue the stop even on main: an impression the tracker already queued
+    // must reach the session before it finishes, or OM rejects it.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [viewabilityAdSession stopOMIDAdSession:omidAdSession];
+    });
+}
+
+- (void)stopOMIDAdSession {
+    // Same lock as the impression in impressionDetectedWithView:, so the stop is queued after an impression that
+    // already saw the session.
+    @synchronized (self) {
+        HyBidOMIDAdSessionWrapper *omidAdSession = self.omidAdSession;
+        self.omidAdSession = nil;
+        [HyBidNativeAd stopOMIDAdSession:omidAdSession withViewabilityAdSession:self.viewabilityAdSession];
+    }
 }
 
 - (void)stopTrackingClicks {
@@ -426,13 +513,22 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 }
 
 - (void)openBrowser:(NSString*)url navigationType:(NSString *)navigationType {
-    
+    if (!url) {
+        [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Click URL is nil, nothing to open."];
+        return;
+    }
+
     HyBidWebBrowserNavigation navigation = [HyBidInternalWebBrowser.shared webBrowserNavigationBehaviourFromString: navigationType];
-    
+
     if (navigation == HyBidWebBrowserNavigationInternal) {
         [HyBidInternalWebBrowser.shared navigateToURL:url];
     } else {
-        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url] options:@{} completionHandler:nil];
+        NSURL *clickURL = [NSURL URLWithString:url];
+        if (!clickURL) {
+            [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Click URL is not valid, nothing to open."];
+            return;
+        }
+        [[UIApplication sharedApplication] openURL:clickURL options:@{} completionHandler:nil];
     }
 }
 
@@ -568,6 +664,9 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 
 - (void)fetchAssets:(NSArray<NSString *> *)assets {
     if(assets && assets.count > 0) {
+        if (!self.fetchedAssets) {
+            self.fetchedAssets = [NSMutableDictionary dictionary];
+        }
         self.remainingFetchableAssets = assets.count;
         for (NSString *assetURLString in assets) {
             [self fetchAsset:assetURLString];
@@ -579,23 +678,21 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 
 - (void)fetchAsset:(NSString *)assetURLString {
     if (assetURLString && assetURLString.length > 0) {
-        __block NSURL *url = [NSURL URLWithString:assetURLString];
+        NSURL *url = [NSURL URLWithString:assetURLString];
+        // The blocks keep the ad alive until the fetch callback: a mediation adapter may hold it only from that callback on.
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            __weak typeof(self) weakSelf = self;
-            if (weakSelf) {
-                __strong HyBidNativeAd *strongSelf = weakSelf;
-                NSData *data = [NSData dataWithContentsOfURL:url];
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            // Downloads run in parallel; storing the result and counting what is left happen on main, one asset at a time.
+            dispatch_async(dispatch_get_main_queue(), ^{
                 if (data) {
-                    [strongSelf cacheFetchedAssetData:data withUrlString: [url absoluteString]];
-                    [strongSelf checkFetchProgress];
+                    [self cacheFetchedAssetData:data withUrlString:[url absoluteString]];
+                    [self checkFetchProgress];
                 } else {
-                    [strongSelf invokeFetchDidFailWithError:[NSError errorWithDomain:@"Asset can not be downloaded."
-                                                                                code:0
-                                                                            userInfo:nil]];
+                    [self invokeFetchDidFailWithError:[NSError errorWithDomain:@"Asset can not be downloaded."
+                                                                          code:0
+                                                                      userInfo:nil]];
                 }
-                url = nil;
-                strongSelf = nil;
-            }
+            });
         });
     } else {
         [self invokeFetchDidFailWithError:[NSError errorWithDomain:@"Asset URL is nil or empty."
@@ -605,16 +702,8 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 }
 
 - (void)cacheFetchedAssetData:(NSData *)data withUrlString:(NSString*)urlString {
-    if (!self.fetchedAssets) {
-        self.fetchedAssets = [NSMutableDictionary dictionary];
-    }
-    
     if (urlString && data) {
-        @try {
-            self.fetchedAssets[urlString] = data;
-        } @catch (NSException *exception) {
-            NSLog(@"An exception occurred while caching asset data: %@", exception);
-        }
+        self.fetchedAssets[urlString] = data;
     }
 }
 
@@ -634,8 +723,39 @@ NSString * const PNLiteNativeAdBeaconClick = @"click";
 #pragma mark PNLiteImpressionTrackerDelegate
 
 - (void)impressionDetectedWithView:(UIView *)view {
+    // One impression per ad, whatever views it was tracked in. The tracker reports from a background queue.
+    @synchronized (self) {
+        if (self.isImpressionConfirmed) return;
+        // Tracking stopped, or the ad moved to another view, after the tracker picked this view up. Verve doesn't count
+        // it, just as OM can't. Tracking again can still count the impression.
+        if (!self.impressionTracker || self.impressionView != view) {
+            [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Impression detected after tracking stopped or moved to another view, dropping it."];
+            return;
+        }
+        self.isImpressionConfirmed = YES;
+        // Under the stop's lock: reading the session and queuing the impression can't be split by a stop.
+        [self fireOMIDImpression];
+    }
     [self confirmBeaconsWithType:PNLiteNativeAdBeaconImpression];
     [self invokeImpressionConfirmedWithView:view];
+}
+
+- (void)fireOMIDImpression {
+    HyBidOMIDAdSessionWrapper *omidAdSession = self.omidAdSession;
+    if (!omidAdSession) return;
+
+    // The impression tracker reports from a background queue, and OM SDK calls must run on main.
+    // Only the OM call hops, so beacons and the publisher callback keep their thread. The block captures the session,
+    // not the ad: a publisher that stops tracking inside the impression callback must not lose the impression, and the
+    // queued stop lands on main after it.
+    HyBidViewabilityNativeAdSession *viewabilityAdSession = self.viewabilityAdSession;
+    if (NSThread.isMainThread) {
+        [viewabilityAdSession fireOMIDImpressionOccuredEvent:omidAdSession];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [viewabilityAdSession fireOMIDImpressionOccuredEvent:omidAdSession];
+    });
 }
 
 #pragma mark Callback Helpers

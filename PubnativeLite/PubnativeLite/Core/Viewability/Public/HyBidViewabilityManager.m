@@ -5,6 +5,7 @@
 //
 
 #import "HyBidViewabilityManager.h"
+#import <objc/runtime.h>
 
 #if __has_include(<HyBid/HyBid-Swift.h>)
     #import <UIKit/UIKit.h>
@@ -23,6 +24,7 @@
 #endif
 
 static NSString *const OMIDSDKJSFilename = @"omsdk";
+static char HyBidOMIDAdEventsKey;
 
 @interface HyBidViewabilityManager ()
 @property (nonatomic, strong) NSString *omidJSString;
@@ -100,28 +102,42 @@ static NSString *const OMIDSDKJSFilename = @"omsdk";
     if (!omidAdSessionWrapper.adSession) return nil;
 
     @synchronized(self) {
-        if (!self.omidAdSession || self.omidAdSession.adSession != omidAdSessionWrapper.adSession) {
-            self.omidAdSession = omidAdSessionWrapper;
-            
-            NSError *adEventsError = nil;
-            if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
-                #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
-                self.adEvents = [[OMIDPubnativenetAdEvents alloc] initWithAdSession:omidAdSessionWrapper.adSession
-                                                                              error:&adEventsError];
-                #endif
-            } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
-                #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
-                self.adEvents = [[OMIDSmaatoAdEvents alloc] initWithAdSession:omidAdSessionWrapper.adSession error:&adEventsError];
-                #endif
-            }
-            
-            if (adEventsError) {
-                [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Failed to initialize ad events: %@", adEventsError.localizedDescription]];
-            }
+        if (self.omidAdSession && self.omidAdSession.adSession == omidAdSessionWrapper.adSession) {
+            return self.adEvents;
         }
 
-        return self.adEvents;
+        // OM SDK rejects a second AdEvents for the same session, so each wrapper keeps the one it got.
+        // AdEvents retains its session, so it lives on the wrapper rather than in a cache that outlives it.
+        id adEvents = objc_getAssociatedObject(omidAdSessionWrapper, &HyBidOMIDAdEventsKey);
+        if (!adEvents) {
+            adEvents = [self createAdEventsForAdSession:omidAdSessionWrapper.adSession];
+            objc_setAssociatedObject(omidAdSessionWrapper, &HyBidOMIDAdEventsKey, adEvents, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        self.omidAdSession = omidAdSessionWrapper;
+        self.adEvents = adEvents;
+        return adEvents;
     }
+}
+
+- (id)createAdEventsForAdSession:(id)adSession {
+    NSError *adEventsError = nil;
+    id adEvents = nil;
+    if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
+        #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
+        adEvents = [[OMIDPubnativenetAdEvents alloc] initWithAdSession:adSession error:&adEventsError];
+        #endif
+    } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
+        #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
+        adEvents = [[OMIDSmaatoAdEvents alloc] initWithAdSession:adSession error:&adEventsError];
+        #endif
+    }
+
+    if (adEventsError) {
+        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Failed to initialize ad events: %@", adEventsError.localizedDescription]];
+    }
+
+    return adEvents;
 }
 
 - (id)getMediaEvents:(HyBidOMIDAdSessionWrapper *)omidAdSessionWrapper {
@@ -144,6 +160,39 @@ static NSString *const OMIDSDKJSFilename = @"omsdk";
     }
 
     return mediaEvents;
+}
+
+#pragma mark - OMID Session Configuration
+
+- (id)getNativeDisplayAdSessionConfiguration {
+    NSError *configurationError = nil;
+    id configuration = nil;
+
+    if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
+        #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
+        configuration = [[OMIDPubnativenetAdSessionConfiguration alloc] initWithCreativeType:OMIDCreativeTypeNativeDisplay
+                                                                             impressionType:OMIDImpressionTypeBeginToRender
+                                                                            impressionOwner:OMIDNativeOwner
+                                                                           mediaEventsOwner:OMIDNoneOwner
+                                                                 isolateVerificationScripts:NO
+                                                                                      error:&configurationError];
+        #endif
+    } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
+        #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
+        configuration = [[OMIDSmaatoAdSessionConfiguration alloc] initWithCreativeType:OMIDCreativeTypeNativeDisplay
+                                                                        impressionType:OMIDImpressionTypeBeginToRender
+                                                                       impressionOwner:OMIDNativeOwner
+                                                                      mediaEventsOwner:OMIDNoneOwner
+                                                            isolateVerificationScripts:NO
+                                                                                 error:&configurationError];
+        #endif
+    }
+
+    if (configurationError) {
+        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Failed to create native display ad session configuration: %@", configurationError.localizedDescription]];
+    }
+
+    return configuration;
 }
 
 #pragma mark - Activation Status

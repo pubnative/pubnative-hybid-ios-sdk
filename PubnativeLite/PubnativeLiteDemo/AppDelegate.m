@@ -18,6 +18,7 @@
 @interface AppDelegate ()
 
 @property (nonatomic, strong) HyBidConfigManager *configManager;
+@property (nonatomic, assign) BOOL initialFlowConfigured;
 
 @end
 
@@ -30,43 +31,8 @@
     
     if([[NSUserDefaults standardUserDefaults] boolForKey:kHyBidDemoPublisherModeKey]) {
         [HyBid initWithAppToken:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey] completion:nil];
-    } else {
-        //The following UIAlertController & SDK initialisation sequence is just for QA purposes. In real life, there's no such flow for SDK initialisation.
-        [self.window makeKeyAndVisible];
-        
-        self.configManager = [HyBidConfigManager new];
-        //Setting the appToken param here for HyBidConfigManager methods can use it.
-        //Those methods are getting called before initWithAppToken: hence, no appToken to be used beforehand.
-        [HyBidSDKConfig sharedConfig].appToken = [[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey];
-        UIAlertController *sdkConfigURLAlert = [UIAlertController alertControllerWithTitle:kHyBidSDKConfigAlertTitle
-                                                                                   message:@""
-                                                                            preferredStyle:UIAlertControllerStyleAlert];
-        [sdkConfigURLAlert setValue:[[NSAttributedString alloc] initWithString:[PNLiteDemoSettings sharedInstance].sdkConfigAlertMessage
-                                                                    attributes:[PNLiteDemoSettings sharedInstance].sdkConfigAlertAttributes]
-                             forKey:@"attributedMessage"];
-        
-        [sdkConfigURLAlert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-            textField.keyboardType = UIKeyboardTypeASCIICapable;
-            textField.placeholder = kHyBidSDKConfigAlertTextFieldPlaceholder;
-        }];
-        
-        __weak UITextField *weakTextField = [sdkConfigURLAlert.textFields firstObject];
-        UIAlertAction *testingURL = [UIAlertAction actionWithTitle:kHyBidSDKConfigAlertActionTitleForTesting
-                                                             style:UIAlertActionStyleDestructive
-                                                           handler:^(UIAlertAction *action) {
-            [HyBidSDKConfig sharedConfig].customRemoteConfigURL = weakTextField.text;
-            [HyBid initWithAppToken:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey] completion:nil];
-        }];
-        UIAlertAction *productionURL = [UIAlertAction actionWithTitle:kHyBidSDKConfigAlertActionTitleForProduction
-                                                                style:UIAlertActionStyleCancel
-                                                              handler:^(UIAlertAction *action) {
-            [HyBid initWithAppToken:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey] completion:nil];
-        }];
-        [sdkConfigURLAlert addAction:testingURL];
-        [sdkConfigURLAlert addAction:productionURL];
-        [self.window.rootViewController presentViewController:sdkConfigURLAlert animated:YES completion:nil];
     }
-    
+
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kHyBidDemoReportingKey];
     [HyBid setReporting:YES];
     // Configure Firebase app
@@ -93,6 +59,52 @@
     [HyBid getCustomRequestSignalData];
 
     return YES;
+}
+
+- (void)configureInitialFlowForWindow:(UIWindow *)window {
+    // UIKit can disconnect and reconnect the scene; run the config alert and SDK init only once per process.
+    if (self.initialFlowConfigured) {
+        return;
+    }
+    self.initialFlowConfigured = YES;
+
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kHyBidDemoPublisherModeKey]) {
+        return;
+    }
+
+    //The following UIAlertController & SDK initialisation sequence is just for QA purposes. In real life, there's no such flow for SDK initialisation.
+
+    self.configManager = [HyBidConfigManager new];
+    //Setting the appToken param here for HyBidConfigManager methods can use it.
+    //Those methods are getting called before initWithAppToken: hence, no appToken to be used beforehand.
+    [HyBidSDKConfig sharedConfig].appToken = [[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey];
+    UIAlertController *sdkConfigURLAlert = [UIAlertController alertControllerWithTitle:kHyBidSDKConfigAlertTitle
+                                                                               message:@""
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [sdkConfigURLAlert setValue:[[NSAttributedString alloc] initWithString:[PNLiteDemoSettings sharedInstance].sdkConfigAlertMessage
+                                                                attributes:[PNLiteDemoSettings sharedInstance].sdkConfigAlertAttributes]
+                         forKey:@"attributedMessage"];
+
+    [sdkConfigURLAlert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.keyboardType = UIKeyboardTypeASCIICapable;
+        textField.placeholder = kHyBidSDKConfigAlertTextFieldPlaceholder;
+    }];
+
+    __weak UITextField *weakTextField = [sdkConfigURLAlert.textFields firstObject];
+    UIAlertAction *testingURL = [UIAlertAction actionWithTitle:kHyBidSDKConfigAlertActionTitleForTesting
+                                                         style:UIAlertActionStyleDestructive
+                                                       handler:^(UIAlertAction *action) {
+        [HyBidSDKConfig sharedConfig].customRemoteConfigURL = weakTextField.text;
+        [HyBid initWithAppToken:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey] completion:nil];
+    }];
+    UIAlertAction *productionURL = [UIAlertAction actionWithTitle:kHyBidSDKConfigAlertActionTitleForProduction
+                                                            style:UIAlertActionStyleCancel
+                                                          handler:^(UIAlertAction *action) {
+        [HyBid initWithAppToken:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoAppTokenKey] completion:nil];
+    }];
+    [sdkConfigURLAlert addAction:testingURL];
+    [sdkConfigURLAlert addAction:productionURL];
+    [window.rootViewController presentViewController:sdkConfigURLAlert animated:YES completion:nil];
 }
 
 

@@ -13,7 +13,7 @@ public class HyBidVASTEventBeaconsManager: NSObject {
     private let eventTypeMacro = "[EVENTTYPE]"
     private let onTopOfMacro = "[ONTOPOF]"
     private let errorCodeMacro = "[ERRORCODE]"
-    private let allowedAssetGroupIDforBeacons = [VAST_MRECT, VAST_INTERSTITIAL, VAST_REWARDED, MRAID_300x600, MRAID_320x480, MRAID_480x320, MRAID_1024x768, MRAID_768x1024]
+    private let allowedAssetGroupIDforBeacons = [VAST_MRECT, VAST_INTERSTITIAL, MRAID_300x600, MRAID_320x480, MRAID_480x320, MRAID_1024x768, MRAID_768x1024]
     private let vastSDKeventsList: [HyBidVASTsdkEvent] = [
         //MARK: - LOAD_EVENTS
         HyBidVASTsdkEvent(name: EventType.LOAD, vastEventBeaconType: .sdk_event),

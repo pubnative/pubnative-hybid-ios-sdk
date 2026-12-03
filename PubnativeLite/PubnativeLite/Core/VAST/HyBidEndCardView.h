@@ -25,6 +25,7 @@
 @protocol HyBidEndCardViewDelegate<NSObject>
 @optional
 - (void)endCardViewDidDisplay;
+- (void)endCardViewWillClose;
 - (void)endCardViewCloseButtonTapped;
 - (void)endCardViewSkipButtonTapped;
 - (void)endCardViewFailedToLoad;

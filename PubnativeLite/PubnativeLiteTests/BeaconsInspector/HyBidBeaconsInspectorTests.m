@@ -699,6 +699,25 @@
     [self waitForExpectationsWithTimeout:10.0 handler:nil];
 }
 
+// VMI-1842: a chain that fails has no model, the inspector reads the documents the parser got to, malformed one included.
+- (void)testHelper_adBeaconDictionariesFromResponse_withWrapperToMalformedTarget_listsWrapperBeacons {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    [@"<VAST version=\"4.2\"><Ad><InLine>" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [self addTeardownBlock:^{ [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; }];
+    NSString *vast = [NSString stringWithFormat:@"<VAST version=\"4.2\"><Ad id=\"w\"><Wrapper><AdSystem>Test</AdSystem>"
+                      "<VASTAdTagURI>%@</VASTAdTagURI>"
+                      "<Impression><![CDATA[https://wrapper-impression.test]]></Impression>"
+                      "</Wrapper></Ad></VAST>", [NSURL fileURLWithPath:path].absoluteString];
+
+    XCTestExpectation *exp = [self expectationWithDescription:@"failed chain beacons"];
+    [HyBidBeaconsInspectorHelper adBeaconDictionariesFromResponse:vast completion:^(NSArray<NSDictionary<NSString *, id> *> *dicts) {
+        NSArray *urls = [dicts valueForKey:@"url"];
+        XCTAssertEqualObjects(urls, @[@"https://wrapper-impression.test"]);
+        [exp fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:10.0 handler:nil];
+}
+
 - (void)testHelper_adBeaconDictionariesFromResponse_withVASTWrapper_extractsWrapperImpressions {
     NSString *vast = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                      @"<VAST version=\"3.0\">"
@@ -797,6 +816,23 @@
         NSArray *clickThroughs = [dicts filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"type == 'ClickThrough'"]];
         XCTAssertEqual(clickThroughs.count, 1);
         XCTAssertEqualObjects(clickThroughs.firstObject[@"url"], @"https://video-click.test");
+        [exp fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:10.0 handler:nil];
+}
+
+- (void)testHelper_adBeaconDictionariesFromResponse_withVASTCompanionClickTracking {
+    NSString *vast = @"<VAST version=\"2.0\"><Ad><InLine><AdSystem>Test</AdSystem><Creatives><Creative><CompanionAds>"
+                     @"<Companion width=\"320\" height=\"480\">"
+                     @"<CompanionClickThrough><![CDATA[https://companion-click.test]]></CompanionClickThrough>"
+                     @"<CompanionClickTracking><![CDATA[https://companion-tracking.test/1]]></CompanionClickTracking>"
+                     @"<CompanionClickTracking><![CDATA[https://companion-tracking.test/2]]></CompanionClickTracking>"
+                     @"</Companion></CompanionAds></Creative></Creatives></InLine></Ad></VAST>";
+
+    XCTestExpectation *exp = [self expectationWithDescription:@"companion click tracking"];
+    [HyBidBeaconsInspectorHelper adBeaconDictionariesFromResponse:vast completion:^(NSArray<NSDictionary<NSString *, id> *> *dicts) {
+        NSArray *trackings = [dicts filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"type == 'CompanionClickTracking'"]];
+        XCTAssertEqualObjects([trackings valueForKey:@"url"], (@[@"https://companion-tracking.test/1", @"https://companion-tracking.test/2"]));
         [exp fulfill];
     }];
     [self waitForExpectationsWithTimeout:10.0 handler:nil];

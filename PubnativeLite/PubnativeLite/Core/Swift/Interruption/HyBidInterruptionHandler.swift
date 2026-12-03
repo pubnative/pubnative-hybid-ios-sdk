@@ -30,9 +30,23 @@ public class HyBidInterruptionHandler: NSObject {
     private var interruptions = [HyBidInterruption]()
     private var activeContextStack: [HyBidAdContext] = []
 
-    public override init() {
+    public override convenience init() {
+        // The state can only be read on main. Off main (publisher code calling `shared` first) the app is taken as active.
+        self.init(applicationState: Thread.isMainThread ? UIApplication.shared.applicationState : .active)
+    }
+
+    /// `applicationState` is the app state when the handler is created.
+    init(applicationState: UIApplication.State) {
         super.init()
         addObservers()
+        // The handler is created on first use, which can come after willResignActive. Only didBecomeActive is still to
+        // come then, so it has to find the app interruption, or an ad paused meanwhile never gets its focus back.
+        recordAppLifeCycleInterruptionIfNotActive(applicationState)
+    }
+
+    private func recordAppLifeCycleInterruptionIfNotActive(_ applicationState: UIApplication.State) {
+        guard applicationState != .active else { return }
+        interruptions.append(HyBidInterruption(type: .appLifeCycle))
     }
 
     deinit {
@@ -80,10 +94,10 @@ public class HyBidInterruptionHandler: NSObject {
         overlappingElementDelegate?.adHasNoFocus?()
     }
 
-    private func notifyFocusIfNeeded() {
+    private func notifyFocusIfNeeded(toOverlay: Bool = true) {
         guard interruptions.isEmpty else { return }
         activeDelegate()?.adHasFocus?()
-        overlappingElementDelegate?.adHasFocus?()
+        if toOverlay { overlappingElementDelegate?.adHasFocus?() }
     }
 
     // MARK: - Observers
@@ -110,16 +124,36 @@ public class HyBidInterruptionHandler: NSObject {
     }
 
     /// Removes all interruptions of the given type. Notifies focus only when at least one was present (idempotent).
-    private func removeAdInterruption(interruptionType: HyBidInterruptionType) {
+    private func removeAdInterruption(interruptionType: HyBidInterruptionType, notifiesFocus: Bool = true) {
         let hadAny = interruptions.contains { $0.type == interruptionType }
         interruptions.removeAll { $0.type == interruptionType }
-        if hadAny { notifyFocusIfNeeded() }
+        if hadAny && notifiesFocus { notifyFocusIfNeeded() }
     }
 
     @objc public func hasOnlyAppLifeCycleInterruption() -> Bool {
         return interruptions.count == 1 && interruptions.last?.type == .appLifeCycle
     }
 
+    @objc public func hasAdScreenOnTop() -> Bool {
+        return interruptions.contains { $0.type != .appLifeCycle }
+    }
+
+}
+
+// MARK: - App screen over a fullscreen ad
+// The app can present its own fullscreen screen over the ad (consent, login, in-app message). The ad is still shown,
+// so it is an interruption like the App Store page, not a close (VMI-1946)
+extension HyBidInterruptionHandler {
+    @objc public func appScreenDidCoverAd() {
+        setAdInterruption(interruptionType: .appScreenOnTop)
+    }
+    @objc public func appScreenDidUncoverAd() {
+        removeAdInterruption(interruptionType: .appScreenOnTop)
+    }
+    /// The ad closed while covered, so it never comes back to give the focus to
+    @objc public func adDidCloseWhileCoveredByAppScreen() {
+        removeAdInterruption(interruptionType: .appScreenOnTop, notifiesFocus: false)
+    }
 }
 
 // MARK: - Endcard notifier
@@ -161,7 +195,9 @@ extension HyBidInterruptionHandler {
         activeDelegate()?.productViewControllerDidShow?()
     }
     public func productViewControllerDidFinish() {
-        HyBidSKAdNetworkViewController.shared.isStoreKitViewPresented = false
+        productViewControllerDidFinish(givesOverlayFocusBack: true)
+    }
+    func productViewControllerDidFinish(givesOverlayFocusBack: Bool) {
         let hadStoreKit = interruptions.contains { $0.type == .storeKitView || $0.type == .autoStoreKitView }
         if hadStoreKit, let first = interruptions.first(where: { $0.type == .storeKitView || $0.type == .autoStoreKitView }) {
             if HyBidSDKConfig.sharedConfig.reporting {
@@ -170,9 +206,15 @@ extension HyBidInterruptionHandler {
             }
         }
         interruptions.removeAll { $0.type == .storeKitView || $0.type == .autoStoreKitView }
-        if hadStoreKit { notifyFocusIfNeeded() }
+        if hadStoreKit { notifyFocusIfNeeded(toOverlay: givesOverlayFocusBack) }
         activeDelegate()?.productViewControllerDidFinish?()
         overlappingElementDelegate?.productViewControllerDidFinish?()
+    }
+    // The overlay hid on productViewControllerWillShow and no page added an interruption, so give it the focus back here.
+    // Other interruptions give it back when they end.
+    public func productViewControllerDidNotShow() {
+        guard interruptions.isEmpty else { return }
+        overlappingElementDelegate?.adHasFocus?()
     }
     @objc public func productViewControllerDidFail(error: Error) {
         activeDelegate()?.productViewControllerDidFail?(error: error)

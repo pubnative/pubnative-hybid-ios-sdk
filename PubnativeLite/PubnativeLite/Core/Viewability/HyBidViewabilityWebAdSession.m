@@ -22,7 +22,6 @@
 
 @interface HyBidViewabilityWebAdSession()
 @property (nonatomic, strong) id omidMediaEvents;
-@property (nonatomic, strong) id adEvents;
 @end
 
 @implementation HyBidViewabilityWebAdSession
@@ -115,28 +114,6 @@
     }
 
     return nil;
-}
-
-- (void)fireOMIDAdLoadEvent:(id)omidAdSession {
-    [super fireOMIDAdLoadEvent:omidAdSession];
-    if (![HyBidViewabilityManager sharedInstance].isViewabilityMeasurementActivated) return;
-    
-    if (omidAdSession) {
-        self.adEvents = [[HyBidViewabilityManager sharedInstance] getAdEvents:omidAdSession];
-
-        NSError *loadedError;
-        if (self.adEvents) {
-            if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
-                #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
-                [(OMIDPubnativenetAdEvents *)self.adEvents loadedWithError:&loadedError];
-                #endif
-            } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
-                #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
-                [(OMIDSmaatoAdEvents *)self.adEvents loadedWithError:&loadedError];
-                #endif
-            }
-        }
-    }
 }
 
 @end

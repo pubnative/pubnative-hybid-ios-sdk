@@ -39,6 +39,7 @@
     CLLocation *_originalLastKnownLocation;
     BOOL _originalLocationTrackingEnabled;
     BOOL _originalCoppa;
+    NSDictionary<NSString *, NSNumber *> *_originalImpressionCounter;
 }
 
 - (void)setUp {
@@ -49,6 +50,7 @@
     _originalLocationTrackingEnabled = HyBidLocationConfig.sharedConfig.locationTrackingEnabled;
     _originalCoppa = HyBidConsentConfig.sharedConfig.coppa;
     HyBidConsentConfig.sharedConfig.coppa = NO;
+    _originalImpressionCounter = [HyBidSessionManager sharedInstance].impressionCounter;
 }
 
 - (void)tearDown {
@@ -58,6 +60,7 @@
     [[PNLiteLocationManager sharedInstance] setValue:_originalLastKnownLocation forKey:@"lastKnownLocation"];
     HyBidLocationConfig.sharedConfig.locationTrackingEnabled = _originalLocationTrackingEnabled;
     HyBidConsentConfig.sharedConfig.coppa = _originalCoppa;
+    [HyBidSessionManager sharedInstance].impressionCounter = _originalImpressionCounter;
 
     self.adFactory = nil;
     [super tearDown];
@@ -218,6 +221,26 @@
 
     XCTAssertEqualObjects(model.requestParameters[HyBidRequestParameter.lat], @"52.35");
     XCTAssertEqualObjects(model.requestParameters[HyBidRequestParameter.lon], @"-73.94");
+}
+
+#pragma mark - createAdRequest: impdepth tests (VMI-1785)
+
+- (PNLiteAdRequestModel *)createAdRequestWithZoneID:(NSString *)zoneID {
+    return [self.adFactory createAdRequestWithZoneID:zoneID
+                                        withAppToken:@"token"
+                                          withAdSize:HyBidAdSize.SIZE_320x50
+                          withSupportedAPIFrameworks:nil
+                                 withIntegrationType:HEADER_BIDDING
+                                          isRewarded:NO
+                                      isUsingOpenRTB:NO
+                                 mediationVendorName:nil];
+}
+
+- (void)test_createAdRequest_setsImpressionDepthFromCounter_orZeroForUnknownZone {
+    [HyBidSessionManager sharedInstance].impressionCounter = @{@"15": @3};
+
+    XCTAssertEqualObjects([self createAdRequestWithZoneID:@"15"].requestParameters[HyBidRequestParameter.impressionDepth], @"3");
+    XCTAssertEqualObjects([self createAdRequestWithZoneID:@"6"].requestParameters[HyBidRequestParameter.impressionDepth], @"0");
 }
 
 #pragma mark - formatUTCTime tests

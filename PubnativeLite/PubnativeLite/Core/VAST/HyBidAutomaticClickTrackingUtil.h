@@ -10,10 +10,19 @@
 @class HyBidAd;
 
 typedef NS_ENUM(NSInteger, HyBidClickThroughType) {
-    HyBidClickThroughTypeNone,
     HyBidClickThroughTypeVideo,
     HyBidClickThroughTypeCompanion,
 };
+
+@interface HyBidClickThrough : NSObject
+
+@property (nonatomic, copy, readonly) NSString *declaredURL;
+@property (nonatomic, assign, readonly) HyBidClickThroughType type;
+
++ (instancetype)clickThroughWithDeclaredURL:(NSString *)declaredURL type:(HyBidClickThroughType)type;
+- (void)reportOpened:(BOOL)opened;
+
+@end
 
 @interface HyBidAutomaticClickTrackingUtil : NSObject
 
@@ -23,9 +32,11 @@ typedef NS_ENUM(NSInteger, HyBidClickThroughType) {
                 withProcessor:(HyBidVASTEventProcessor *)eventProcessor
                   alreadySent:(BOOL)alreadySent;
 
++ (BOOL)sendCompanionClickTrackingURLs:(NSArray<NSString *> *)urls
+                         withProcessor:(HyBidVASTEventProcessor *)eventProcessor
+                           alreadySent:(BOOL)alreadySent;
+
 + (BOOL)trackClickEventWithProcessor:(HyBidVASTEventProcessor *)eventProcessor
                       alreadyTracked:(BOOL)alreadyTracked;
-
-+ (void)reportClickThroughURL:(NSString *)url type:(HyBidClickThroughType)type opened:(BOOL)opened;
 
 @end

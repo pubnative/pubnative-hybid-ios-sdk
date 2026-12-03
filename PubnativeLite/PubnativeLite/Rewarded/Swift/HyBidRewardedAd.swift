@@ -204,9 +204,7 @@ public class HyBidRewardedAd: NSObject {
             self.initialRenderTimestamp = Date().timeIntervalSince1970
             let initialLoadTimestamp = (self.initialLoadTimestamp ?? 0.0)
             let adExpireTime = initialLoadTimestamp + TIME_TO_EXPIRE
-            if let zoneID = self.zoneID {
-                HyBidSessionManager.sharedInstance.sessionDuration(zoneID: zoneID)
-            }
+            HyBidSessionManager.sharedInstance.sessionDuration(zoneID: self.zoneID)
             if initialLoadTimestamp < adExpireTime {
                 self.rewardedPresenter?.show()
             } else {
@@ -225,9 +223,7 @@ public class HyBidRewardedAd: NSObject {
             self.initialRenderTimestamp = Date().timeIntervalSince1970
             let initialLoadTimestamp = (self.initialLoadTimestamp ?? 0.0)
             let adExpireTime = initialLoadTimestamp + TIME_TO_EXPIRE
-            if let zoneID = self.zoneID {
-                HyBidSessionManager.sharedInstance.sessionDuration(zoneID: zoneID)
-            }
+            HyBidSessionManager.sharedInstance.sessionDuration(zoneID: self.zoneID)
             if initialLoadTimestamp < adExpireTime {
                 self.rewardedPresenter?.show(from: viewController)
             } else {
@@ -240,6 +236,19 @@ public class HyBidRewardedAd: NSObject {
         }
     }
     
+    // A show the SDK did not present (13/14, e.g. a VAST ad over a VAST full-screen ad, VMI-1994). The ad loaded fine
+    // and stays ready, so this is a render error: no load_fail event or LOAD_FAIL beacon for it.
+    private func failRefusedShow(error: NSError) {
+        if HyBidSDKConfig.sharedConfig.reporting {
+            var properties = HyBid.reportingManager().addCommonProperties(forAd: self.ad, withRequest: self.rewardedAdRequest)
+            properties[Common.ERROR_MESSAGE] = error.localizedDescription
+            properties[Common.ERROR_CODE] = String(format: "%ld", error.code)
+            self.reportEvent(EventType.RENDER_ERROR, properties: properties)
+        }
+        HyBidLogger.errorLog(fromClass: String(describing: HyBidRewardedAd.self), fromMethod: #function, withMessage: error.localizedDescription)
+        self.delegate?.rewardedDidFailWithError(error)
+    }
+
     func hide(from viewController: UIViewController) {
         self.rewardedPresenter?.hide(from: viewController)
     }
@@ -448,6 +457,10 @@ extension HyBidRewardedAd {
     }
     
     func rewardedPresenter(_ rewardedPresenter: HyBidRewardedPresenter!, didFailWithError error: Error!) {
+        let refusedShow: NSError = .hyBidRenderingRewarded()
+        if let error = error as NSError?, error.domain == refusedShow.domain, error.code == refusedShow.code {
+            return self.failRefusedShow(error: error)
+        }
         self.invokeDidFailWithError(error: error)
     }
     
@@ -472,6 +485,10 @@ extension HyBidRewardedAd {
     
     func rewardedPresenterDidDismiss(_ rewardedPresenter: HyBidRewardedPresenter!) {
         self.invokeOnReward()
+        self.invokeDidDismiss()
+    }
+
+    func rewardedPresenterDidDismissWithoutReward(_ _: HyBidRewardedPresenter!) {
         self.invokeDidDismiss()
     }
     

@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import "HyBidViewabilityNativeAdSession.h"
 #import "HyBidOMIDAdSessionWrapper.h"
+#import "HyBidViewabilityManager.h"
 
 /// Fake session that responds to eventFilter so getAdEvents (OMSDK path) does not crash when OMSDK is linked.
 @interface FakeOMIDSessionForNativeAdSessionTests : NSObject
@@ -15,7 +16,18 @@
 - (id)eventFilter { return nil; }
 @end
 
-/// Unit tests for HyBidViewabilityNativeAdSession sharedInstance and createOMID when viewability inactive.
+/// Counts loaded events, standing in for OM SDK AdEvents.
+@interface CountingAdEventsForNativeAdSessionTests : NSObject
+@property (nonatomic, assign) NSUInteger loadedCount;
+@end
+@implementation CountingAdEventsForNativeAdSessionTests
+- (BOOL)loadedWithError:(NSError **)error {
+    self.loadedCount++;
+    return YES;
+}
+@end
+
+/// Unit tests for HyBidViewabilityNativeAdSession sharedInstance and fireOMIDAdLoadEvent.
 @interface HyBidViewabilityNativeAdSessionTests : XCTestCase
 @end
 
@@ -28,16 +40,7 @@
     XCTAssertEqual(a, b);
 }
 
-- (void)testCreateOMIDAdSessionforNative_withViewability_callsCreateOMID {
-    // When viewability is active (e.g. in test env with OMSDK), may return wrapper; when inactive, returns nil.
-    UIView *view = [[UIView alloc] init];
-    NSMutableArray *scripts = [NSMutableArray array];
-    HyBidOMIDAdSessionWrapper *wrapper = [[HyBidViewabilityNativeAdSession sharedInstance] createOMIDAdSessionforNative:view withScript:scripts];
-    // Just assert the method returns without crashing; result depends on isViewabilityMeasurementActivated and OMSDK
-    (void)wrapper;
-}
-
-// MARK: - fireOMIDAdLoadEvent: coverage (HyBidViewabilityNativeAdSession override: getAdEvents, loadedWithError, error logging)
+// MARK: - fireOMIDAdLoadEvent:
 
 - (void)testFireOMIDAdLoadEvent_nilWrapper_doesNotCrash {
     HyBidViewabilityNativeAdSession *session = [HyBidViewabilityNativeAdSession sharedInstance];
@@ -51,6 +54,28 @@
     HyBidOMIDAdSessionWrapper *wrapper = [[HyBidOMIDAdSessionWrapper alloc] initWithAdSession:fakeSession];
     HyBidViewabilityNativeAdSession *session = [HyBidViewabilityNativeAdSession sharedInstance];
     XCTAssertNoThrow([session fireOMIDAdLoadEvent:wrapper]);
+}
+
+- (void)testFireOMIDAdLoadEvent_sendsLoadedOnce {
+    HyBidViewabilityManager *manager = [HyBidViewabilityManager sharedInstance];
+    BOOL wasEnabled = manager.viewabilityMeasurementEnabled;
+    manager.viewabilityMeasurementEnabled = YES;
+    [self addTeardownBlock:^{
+        manager.viewabilityMeasurementEnabled = wasEnabled;
+        manager.omidAdSession = nil;
+        manager.adEvents = nil;
+    }];
+    if (!manager.isViewabilityMeasurementActivated) {
+        XCTSkip(@"OM SDK is not active in this test run.");
+    }
+    CountingAdEventsForNativeAdSessionTests *adEvents = [[CountingAdEventsForNativeAdSessionTests alloc] init];
+    HyBidOMIDAdSessionWrapper *wrapper = [[HyBidOMIDAdSessionWrapper alloc] initWithAdSession:[[NSObject alloc] init]];
+    manager.omidAdSession = wrapper;
+    manager.adEvents = adEvents;
+
+    [[HyBidViewabilityNativeAdSession sharedInstance] fireOMIDAdLoadEvent:wrapper];
+
+    XCTAssertEqual(adEvents.loadedCount, 1U, @"OM SDK accepts only one loaded event per session.");
 }
 
 @end

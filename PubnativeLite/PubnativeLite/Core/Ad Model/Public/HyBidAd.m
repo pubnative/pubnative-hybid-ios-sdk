@@ -1084,7 +1084,7 @@ static NSArray<NSDictionary *> *HyBidValidSKANFidelities(id fidelities) {
 
 - (HyBidCTAData *)ctaData {
 
-    if (![HyBidAdExperienceManager hasBrandExperience:self] || ([self.assetGroupID intValue] != VAST_INTERSTITIAL && [self.assetGroupID intValue] != VAST_REWARDED)) {
+    if (![HyBidAdExperienceManager hasBrandExperience:self] || [self.assetGroupID intValue] != VAST_INTERSTITIAL) {
         return [[HyBidCTAData alloc] initWithSize:HyBidCTASizeDefault location:HyBidCTALocationDefault];
     }
     

@@ -6,6 +6,7 @@
 #import <XCTest/XCTest.h>
 #import "PNLiteAdPresenterDecorator.h"
 #import "HyBidAdPresenter.h"
+#import "HyBidAdPresenter+Internal.h"
 #import "HyBidAdTracker.h"
 #import "HyBidAdSize.h"
 #import "HyBidAd.h"
@@ -18,6 +19,24 @@
 
 @interface PNLiteAdPresenterDecorator (TestCoverage)
 - (void)percentVisibleDidChange:(CGFloat)newValue;
+@end
+
+@interface TearDownCountingAdPresenter : HyBidAdPresenter
+@property (nonatomic, assign) NSUInteger tearDownCount;
+@end
+
+@implementation TearDownCountingAdPresenter
+- (void)tearDown { self.tearDownCount++; }
+@end
+
+@interface LoadCountingAdPresenterDelegate : NSObject <HyBidAdPresenterDelegate>
+@property (nonatomic, assign) NSUInteger didLoadCount;
+@end
+
+@implementation LoadCountingAdPresenterDelegate
+- (void)adPresenter:(HyBidAdPresenter *)adPresenter didLoadWithAd:(UIView *)adView { self.didLoadCount++; }
+- (void)adPresenterDidClick:(HyBidAdPresenter *)adPresenter {}
+- (void)adPresenter:(HyBidAdPresenter *)adPresenter didFailWithError:(NSError *)error {}
 @end
 
 /// Unit tests for PNLiteAdPresenterDecorator to cover init and dealloc paths.
@@ -61,6 +80,29 @@
                                                                                       withAdTracker:nil
                                                                                        withDelegate:nil];
     XCTAssertNoThrow([decorator percentVisibleDidChange:0.5f]);
+}
+
+- (void)testTearDown_reachesTheWrappedPresenter {
+    TearDownCountingAdPresenter *presenter = [[TearDownCountingAdPresenter alloc] init];
+    PNLiteAdPresenterDecorator *decorator = [[PNLiteAdPresenterDecorator alloc] initWithAdPresenter:presenter
+                                                                                      withAdTracker:nil
+                                                                                       withDelegate:nil];
+    [decorator tearDown];
+    XCTAssertEqual(presenter.tearDownCount, 1);
+}
+
+- (void)testSettingDelegateToNil_stopsForwardingCallbacks {
+    HyBidAdPresenter *presenter = [[HyBidAdPresenter alloc] init];
+    LoadCountingAdPresenterDelegate *delegate = [[LoadCountingAdPresenterDelegate alloc] init];
+    PNLiteAdPresenterDecorator *decorator = [[PNLiteAdPresenterDecorator alloc] initWithAdPresenter:presenter
+                                                                                      withAdTracker:nil
+                                                                                       withDelegate:delegate];
+    [decorator adPresenter:presenter didLoadWithAd:[[UIView alloc] init]];
+    XCTAssertEqual(delegate.didLoadCount, 1);
+
+    decorator.delegate = nil;
+    [decorator adPresenter:presenter didLoadWithAd:[[UIView alloc] init]];
+    XCTAssertEqual(delegate.didLoadCount, 1);
 }
 
 - (HyBidAd *)hyBidAdFromTestBundle {

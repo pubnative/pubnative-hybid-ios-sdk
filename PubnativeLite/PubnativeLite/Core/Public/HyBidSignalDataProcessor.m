@@ -144,9 +144,9 @@ NSInteger const HyBidSignalDataResponseStatusRequestMalformed = 422;
                         if (!vastModel) {
                             [self invokeDidFail: error];
                             HyBidVASTEventProcessor *vastEventProcessor = [[HyBidVASTEventProcessor alloc] init];
-                            [vastEventProcessor sendVASTUrls: error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                            [vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
                         } else {
-                            [self fetchEndCardsFromVastAd:vastModel.ads.firstObject completion:^(NSArray<HyBidEndCard *> *endCards) {
+                            [self fetchEndCardsFromVastAd:vastModel.playedAd completion:^(NSArray<HyBidEndCard *> *endCards) {
                                 if ([ad.endcardEnabled boolValue] || (ad.endcardEnabled == nil && HyBidConstants.showEndCard)) {
                                     if (endCards && [endCards count] > 0) {
                                         [ad setHasEndCard:YES];

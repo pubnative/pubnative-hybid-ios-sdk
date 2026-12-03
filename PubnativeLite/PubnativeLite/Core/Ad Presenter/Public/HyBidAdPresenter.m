@@ -5,6 +5,7 @@
 //
 
 #import "HyBidAdPresenter.h"
+#import "HyBidAdPresenter+Internal.h"
 
 @implementation HyBidAdPresenter
 
@@ -26,6 +27,10 @@
 
 - (void)stopTracking {
     // Do nothing, this method should be overriden
+}
+
+- (void)tearDown {
+    [self stopTracking];
 }
 
 - (HyBidAd *)ad {

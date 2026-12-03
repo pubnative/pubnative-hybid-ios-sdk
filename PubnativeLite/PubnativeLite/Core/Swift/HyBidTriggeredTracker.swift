@@ -40,8 +40,19 @@ public class HyBidVASTTracker: NSObject {
         self.beaconName = beaconName
     }
     
+    // The tracking type of the parser Error URLs (HyBidVASTParserErrorURL), on every path that sends them.
+    @objc public static let parserErrorType = "ParserError"
+
+    // Sent every time, never de-duplicated: user interactions, and parser Error URLs. Each parser error belongs to one
+    // failed response, and the list is only cleared when a player or MRAID view is made, so a response that keeps
+    // failing on the ad request would otherwise report its errors once per app session.
+    private var isSentEveryTime: Bool {
+        if type == HyBidVASTTracker.parserErrorType { return true }
+        return HyBidUserInteractionTrackers.allCases.contains { $0.rawValue == type || $0.rawValue == beaconName }
+    }
+
     @objc public func shouldBeTriggered() -> Bool {
-        if HyBidUserInteractionTrackers.allCases.filter({ $0.rawValue == self.type || $0.rawValue == self.beaconName }).count > 0 {
+        if isSentEveryTime {
             return true
         }
         
@@ -53,7 +64,7 @@ public class HyBidVASTTracker: NSObject {
     @objc public func addToTriggeredTrackersList() {
         HyBidVASTTracker.serialQueue.async {
             
-            guard HyBidUserInteractionTrackers.allCases.filter({ $0.rawValue == self.type || $0.rawValue == self.beaconName }).count == 0 else { return }
+            guard !self.isSentEveryTime else { return }
             HyBidVASTTracker.triggeredTrackers.append(self)
         }
     }

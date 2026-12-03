@@ -43,6 +43,7 @@ public class Common: HyBidReportingProperties {
     @objc public static let AGE_OF_APP = "age_of_app"
     @objc public static let BEACON_TYPE = "beacon_type"
     @objc public static let VAST_TRACKER_TYPE = "vast_tracker_type"
+    @objc public static let IS_AUTO_STOREKIT = "is_auto_storekit"
 }
 
 @objc(HyBidReportingEventType)
@@ -107,6 +108,9 @@ public class EventType: HyBidReportingProperties  {
     @objc public static let SKOVERLAY_AUTOMATIC_CUSTOM_ENDCARD_CLICK = "skoverlay_automatic_custom_endcard_click"
     @objc public static let AUTO_STORE_KIT_IMPRESSION = "autostorekit_impression"
     @objc public static let AUTO_STORE_KIT_IMPRESSION_ERROR = "autostorekit_impression_error"
+    @objc public static let STOREKIT_PRESENTATION_ERROR = "storekit_presentation_error"
+    @objc public static let STOREKIT_LOAD_ERROR = "storekit_load_error"
+    @objc public static let STOREKIT_CLICK_SUPPRESSED = "storekit_click_suppressed"
     
     @objc public static let AD_ATTRIBUTION_KIT_AD_TYPE_MACRO = "[aakType]"
     @objc public static let AD_ATTRIBUTION_KIT_APP_IMPRESSION = "aak_app_impression_\(AD_ATTRIBUTION_KIT_AD_TYPE_MACRO)"
@@ -153,5 +157,6 @@ public class VASTTrackerType: HyBidReportingProperties  {
     @objc public static let IMPRESSION = "Impression"
     @objc public static let COMPANION_CLICK_THROUGH = "CompanionClickThrough"
     @objc public static let CLICK_TRACKING = "ClickTracking"
+    @objc public static let COMPANION_CLICK_TRACKING = "CompanionClickTracking"
     @objc public static let PROGRESS = "Progress"
 }

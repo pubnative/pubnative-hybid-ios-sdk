@@ -10,15 +10,19 @@
 #import "HyBid.h"
 #import "HyBidAdRequest.h"
 #import "PNLiteResponseModel.h"
+#import "HyBidAdPresenter.h"
+#import "HyBidAdPresenter+Internal.h"
+#import "PNLiteVASTPlayerViewController.h"
 
 /// Mock delegate to capture load failure (exercises load path and internal cleanUp).
 @interface MockHyBidAdViewDelegate : NSObject <HyBidAdViewDelegate>
 @property (nonatomic, strong) NSError *lastError;
 @property (nonatomic, assign) BOOL willRefreshCalled;
+@property (nonatomic, assign) NSUInteger didLoadCount;
 @property (nonatomic, copy) void (^onWillRefresh)(void);
 @end
 @implementation MockHyBidAdViewDelegate
-- (void)adViewDidLoad:(HyBidAdView *)adView {}
+- (void)adViewDidLoad:(HyBidAdView *)adView { self.didLoadCount++; }
 - (void)adView:(HyBidAdView *)adView didFailWithError:(NSError *)error { self.lastError = error; }
 - (void)adViewDidTrackImpression:(HyBidAdView *)adView {}
 - (void)adViewDidTrackClick:(HyBidAdView *)adView {}
@@ -34,6 +38,7 @@
 - (void)scheduleAutoRefreshTimerWithInitialInterval:(NSTimeInterval)initialInterval
                              deferWhileBackgrounded:(BOOL)deferWhileBackgrounded;
 - (BOOL)isApplicationBackgrounded;
+- (HyBidAdPresenter *)createAdPresenter;
 @property (nonatomic, assign) BOOL shouldRunAutoRefresh;
 @property (nonatomic, assign) BOOL isObservingAppLifecycle;
 @end
@@ -44,6 +49,35 @@
 
 @implementation BackgroundedHyBidAdView
 - (BOOL)isApplicationBackgrounded { return self.pretendBackgrounded; }
+@end
+
+@interface StopCountingAdPresenter : HyBidAdPresenter
+@property (nonatomic, assign) NSUInteger stopTrackingCount;
+@property (nonatomic, assign) NSUInteger tearDownCount;
+@end
+
+@implementation StopCountingAdPresenter
+- (void)load {}
+- (void)stopTracking { self.stopTrackingCount++; }
+- (void)tearDown {
+    self.tearDownCount++;
+    [super tearDown];
+}
+@end
+
+/// Hands out a fresh StopCountingAdPresenter on every render instead of a real banner presenter.
+@interface StubPresenterHyBidAdView : HyBidAdView
+@property (nonatomic, strong) NSMutableArray<StopCountingAdPresenter *> *createdPresenters;
+@end
+
+@implementation StubPresenterHyBidAdView
+- (HyBidAdPresenter *)createAdPresenter {
+    if (!self.createdPresenters) { self.createdPresenters = [NSMutableArray new]; }
+    StopCountingAdPresenter *presenter = [[StopCountingAdPresenter alloc] init];
+    presenter.delegate = self;
+    [self.createdPresenters addObject:presenter];
+    return presenter;
+}
 @end
 
 /// Unit tests for HyBidAdView to improve coverage on new code (e.g. init, cleanUp, load, refresh).
@@ -342,6 +376,71 @@
     PNLiteResponseModel *response = [[PNLiteResponseModel alloc] initWithDictionary:json];
     if (!response.ads.count) return nil;
     return [[HyBidAd alloc] initWithData:response.ads.firstObject withZoneID:@"4"];
+}
+
+// MARK: - Releasing the outgoing ad (VMI-1883)
+
+- (void)testShowingANewAd_stopsTheReplacedPresenterOnce {
+    StubPresenterHyBidAdView *view = [[StubPresenterHyBidAdView alloc] initWithFrame:CGRectMake(0, 0, 300, 250)];
+    [view show];
+    [view show];
+    XCTAssertEqual(view.createdPresenters.count, 2);
+    XCTAssertEqual(view.createdPresenters[0].stopTrackingCount, 1);
+    XCTAssertEqual(view.createdPresenters[0].tearDownCount, 1);
+    XCTAssertEqual(view.createdPresenters[1].stopTrackingCount, 0);
+    XCTAssertEqual(view.createdPresenters[1].tearDownCount, 0);
+}
+
+- (void)testRefresh_stopsTheOutgoingPresenterOnce {
+    StubPresenterHyBidAdView *view = [[StubPresenterHyBidAdView alloc] initWithFrame:CGRectMake(0, 0, 300, 250)];
+    [view show];
+    [view refresh];
+    [view refresh];
+    XCTAssertEqual(view.createdPresenters.firstObject.stopTrackingCount, 1);
+}
+
+- (void)testReleasingTheAdView_stopsThePresenterOnce_andFreesItAfterTheOMGracePeriod {
+    __weak StopCountingAdPresenter *weakPresenter;
+    @autoreleasepool {
+        StubPresenterHyBidAdView *view = [[StubPresenterHyBidAdView alloc] initWithFrame:CGRectMake(0, 0, 300, 250)];
+        [view show];
+        weakPresenter = view.createdPresenters.firstObject;
+        [view.createdPresenters removeAllObjects];
+    }
+    XCTAssertNotNil(weakPresenter, @"the ad is kept for a moment after its OM session finishes");
+    XCTAssertEqual(weakPresenter.stopTrackingCount, 1);
+
+    // Polls instead of checking once at 1.5 s: on a loaded runner the 1 s grace block can still be pending then.
+    XCTNSPredicateExpectation *released = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithBlock:^BOOL(id obj, NSDictionary *bindings) {
+        return weakPresenter == nil;
+    }] object:nil];
+    [self waitForExpectations:@[released] timeout:10.0];
+}
+
+- (void)testReplacedPresenter_finishingItsLoadLate_isIgnored {
+    StubPresenterHyBidAdView *view = [[StubPresenterHyBidAdView alloc] initWithFrame:CGRectMake(0, 0, 300, 250)];
+    MockHyBidAdViewDelegate *delegate = [[MockHyBidAdViewDelegate alloc] init];
+    view.delegate = delegate;
+    [view show];
+    [view show];
+    StopCountingAdPresenter *replaced = view.createdPresenters.firstObject;
+
+    [replaced.delegate adPresenter:replaced didLoadWithAd:[[UIView alloc] init]];
+
+    XCTAssertEqual(view.subviews.count, 0);
+    XCTAssertEqual(delegate.didLoadCount, 0);
+}
+
+- (void)testVASTPlayer_doesNotRetainItsDelegate {
+    PNLiteVASTPlayerViewController *player = [[PNLiteVASTPlayerViewController alloc] init];
+    __weak NSObject *weakDelegate;
+    @autoreleasepool {
+        NSObject *delegate = [[NSObject alloc] init];
+        player.delegate = (NSObject<PNLiteVASTPlayerViewControllerDelegate> *)delegate;
+        weakDelegate = delegate;
+    }
+    XCTAssertNil(weakDelegate);
+    XCTAssertNil(player.delegate);
 }
 
 @end

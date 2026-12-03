@@ -46,5 +46,6 @@
 - (void)displayImageViewWithURL:(NSString *)url withView:(UIView *)view;
 - (void)displayMRAIDWithContent:(NSString *)content withBaseURL:(NSURL *)baseURL;
 - (void)trackEndCardImpression;
+- (void)downloadImageWithURL:(NSURL *)url completionBlock:(void (^)(BOOL succeeded, UIImage *image))completionBlock;
 
 @end

@@ -7,6 +7,7 @@
 #import "PNLiteVASTInterstitialPresenter.h"
 #import "PNLiteVASTPlayerInterstitialViewController.h"
 #import "HyBidVASTPlayerPresentation.h"
+#import "HyBidError.h"
 
 @interface PNLiteVASTInterstitialPresenter()
 
@@ -45,12 +46,21 @@
     [self.vastViewController loadFullScreenPlayerWithPresenter:self withAd:self.adModel withSkipOffset:self.skipOffset];
 }
 
+- (void (^)(void))notShownOverVASTAd {
+    __weak typeof(self) weakSelf = self;
+    return ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        [strongSelf.delegate interstitialPresenter:strongSelf didFailWithError:[NSError hyBidRenderingInterstitial]];
+    };
+}
+
 - (void)show {
-    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController onTopWithAd:self.ad];
+    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController onTopWithAd:self.ad notShownOverVASTAd:[self notShownOverVASTAd]];
 }
 
 - (void)showFromViewController:(UIViewController *)viewController {
-    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController fromViewController:viewController];
+    [HyBidVASTPlayerPresentation showPlayer:self.vastViewController fromViewController:viewController withAd:self.ad notShownOverVASTAd:[self notShownOverVASTAd]];
 }
 
 - (void)hideFromViewController:(UIViewController *)viewController

@@ -85,6 +85,79 @@
 
 }
 
+- (NSData *)vastDocumentWithAdType:(NSString *)adType iconImage:(NSString *)iconImage {
+    NSString *icons = iconImage == nil ? @"" : [NSString stringWithFormat:@"<Icons><Icon program=\"AdChoices\">"
+                                                "<StaticResource creativeType=\"image/png\"><![CDATA[https://example.com/%@]]></StaticResource>"
+                                                "</Icon></Icons>", iconImage];
+    NSString *xml = [NSString stringWithFormat:@"<VAST version=\"3.0\"><Ad id=\"1\"><%@>"
+                     "<Creatives><Creative><Linear>%@</Linear></Creative></Creatives>"
+                     "</%@></Ad></VAST>", adType, icons, adType];
+    return [xml dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+- (void)test_getVASTIcon_iconsInWrapperAndInline_completesOnceWithTheWrapperIcons {
+    NSArray *vastArray = @[[self vastDocumentWithAdType:@"Wrapper" iconImage:@"wrapper.png"],
+                           [self vastDocumentWithAdType:@"InLine" iconImage:@"inline.png"]];
+    NSMutableArray<NSString *> *iconImages = [NSMutableArray array];
+
+    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:vastArray vastString:nil completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+        [iconImages addObject:icons.firstObject.staticResources.firstObject.content ?: @"none"];
+    }];
+
+    XCTAssertEqualObjects(iconImages, @[@"https://example.com/wrapper.png"]);
+}
+
+- (void)test_getVASTIcon_twoAdsInOneDocument_usesOnlyTheFirstAdsIcons {
+    NSString *xml = @"<VAST version=\"3.0\">"
+                    "<Ad id=\"P1\"><InLine><Creatives><Creative><Linear></Linear></Creative></Creatives></InLine></Ad>"
+                    "<Ad id=\"P2\"><InLine><Creatives><Creative><Linear><Icons><Icon program=\"AdChoices\">"
+                    "<StaticResource creativeType=\"image/png\"><![CDATA[https://example.com/P2.png]]></StaticResource>"
+                    "</Icon></Icons></Linear></Creative></Creatives></InLine></Ad>"
+                    "</VAST>";
+    __block NSUInteger completionCount = 0;
+    __block NSArray *receivedIcons = @[];
+
+    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:@[[xml dataUsingEncoding:NSUTF8StringEncoding]] vastString:nil completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+        completionCount++;
+        receivedIcons = icons;
+    }];
+
+    XCTAssertEqual(completionCount, 1);
+    XCTAssertNil(receivedIcons);
+}
+
+- (void)test_getVASTIcon_adPodListedOutOfSequence_usesTheSequenceOneAdsIcons {
+    NSString *(^podAd)(NSString *, NSString *) = ^NSString *(NSString *name, NSString *sequence) {
+        return [NSString stringWithFormat:@"<Ad id=\"%@\" sequence=\"%@\"><InLine><Creatives><Creative><Linear>"
+                "<MediaFiles><MediaFile type=\"video/mp4\" width=\"640\" height=\"360\"><![CDATA[https://example.com/%@.mp4]]></MediaFile></MediaFiles>"
+                "<Icons><Icon program=\"AdChoices\"><StaticResource creativeType=\"image/png\"><![CDATA[https://example.com/%@.png]]></StaticResource></Icon></Icons>"
+                "</Linear></Creative></Creatives></InLine></Ad>", name, sequence, name, name];
+    };
+    NSString *xml = [NSString stringWithFormat:@"<VAST version=\"3.0\">%@%@</VAST>", podAd(@"R2", @"2"), podAd(@"R1", @"1")];
+    NSMutableArray<NSString *> *iconImages = [NSMutableArray array];
+
+    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:@[[xml dataUsingEncoding:NSUTF8StringEncoding]] vastString:nil completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+        [iconImages addObject:icons.firstObject.staticResources.firstObject.content ?: @"none"];
+    }];
+
+    XCTAssertEqualObjects(iconImages, @[@"https://example.com/R1.png"]);
+}
+
+- (void)test_getVASTIcon_noIcons_completesOnceWithoutIcons {
+    NSArray *vastArray = @[[self vastDocumentWithAdType:@"Wrapper" iconImage:nil],
+                           [self vastDocumentWithAdType:@"InLine" iconImage:nil]];
+    __block NSUInteger completionCount = 0;
+    __block NSArray *receivedIcons = @[];
+
+    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:vastArray vastString:nil completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+        completionCount++;
+        receivedIcons = icons;
+    }];
+
+    XCTAssertEqual(completionCount, 1);
+    XCTAssertNil(receivedIcons);
+}
+
 - (HyBidVASTIcon *)getIconFromArray:(NSArray<HyBidVASTIcon *> *)icons {
     for(HyBidVASTIcon *icon in icons) {
         if(icon != nil &&

@@ -71,6 +71,10 @@
                 [(OMIDSmaatoAdEvents *)adEvents impressionOccurredWithError:&impressionError];
                 #endif
             }
+
+            if (impressionError) {
+                [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"OM SDK rejected the impression: %@", impressionError]];
+            }
         }
     }
 

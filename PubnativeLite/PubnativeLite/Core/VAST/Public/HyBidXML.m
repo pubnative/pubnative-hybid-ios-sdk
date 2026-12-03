@@ -284,7 +284,15 @@ static HyBidXMLElement * HyBidXMLFindElementNamedInChain(HyBidXMLElement *startE
 		
 		// detect comment section
 		if (strncmp(elementStart,"<!--",4) == 0) {
-			elementStart = strstr(elementStart,"-->") + 3;
+			char * commentEnd = strstr(elementStart,"-->");
+			
+			if (commentEnd == NULL) {
+				self.parsingErrorDescription = @"Comment not closed";
+				invalidXML = YES;
+				return;
+			}
+			
+			elementStart = commentEnd + 3;
 			continue;
 		}
 
@@ -312,6 +320,13 @@ static HyBidXMLElement * HyBidXMLFindElementNamedInChain(HyBidXMLElement *startE
 			while (elementEnd && strncmp(elementEnd,"<![CDATA[",9) == 0) {
 				// find end of cdata section
 				elementEnd = strstr(elementEnd,"]]>");
+				
+				if (elementEnd == NULL) {
+					self.parsingErrorDescription = @"CDATA element not closed";
+					invalidXML = YES;
+					return;
+				}
+				
 				// find next open tag
 				elementEnd = strstr(elementEnd,"<");
 			}
@@ -351,7 +366,15 @@ static HyBidXMLElement * HyBidXMLFindElementNamedInChain(HyBidXMLElement *startE
 		
         while ((elementEnd = strpbrk(elementEnd, "<>"))) {
 			if (strncmp(elementEnd,"<![CDATA[",9) == 0) {
-				elementEnd = strstr(elementEnd,"]]>")+3;
+				char * attributeCDATAEnd = strstr(elementEnd,"]]>");
+				
+				if (attributeCDATAEnd == NULL) {
+					self.parsingErrorDescription = @"CDATA element not closed";
+					invalidXML = YES;
+					return;
+				}
+				
+				elementEnd = attributeCDATAEnd+3;
 			} else {
 				break;
 			}
@@ -447,8 +470,8 @@ static HyBidXMLElement * HyBidXMLFindElementNamedInChain(HyBidXMLElement *startE
 		// in the following xml the ">" is replaced with \0 by elementEnd. 
 		// element may contain no atributes and would return nil while looking for element name end
 		// <tile> 
-		// find end of element name
-		char * elementNameEnd = strpbrk(xmlElement->name," /");
+		// find end of element name, any XML whitespace can come before the attributes
+		char * elementNameEnd = strpbrk(xmlElement->name," \t\r\n/");
 		
 		
 		// if end was found check for attributes
@@ -512,6 +535,9 @@ static HyBidXMLElement * HyBidXMLFindElementNamedInChain(HyBidXMLElement *startE
 								
 								// search for end cdata
 								CDATAEnd = strstr(CDATAStart,"]]>");
+								
+								// an unclosed cdata keeps the rest of the value as it is
+								if (CDATAEnd == NULL) break;
 								
 								// remove end cdata tag
 								memcpy(CDATAEnd, CDATAEnd+3, strlen(CDATAEnd)-2);

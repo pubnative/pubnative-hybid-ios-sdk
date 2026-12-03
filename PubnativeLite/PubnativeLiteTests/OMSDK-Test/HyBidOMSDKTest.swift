@@ -16,6 +16,7 @@ typealias OMIDPartnerType = OMIDPubnativenetPartner
 typealias OMIDAdSessionType = OMIDPubnativenetAdSession
 typealias OMIDAdSessionContextType = OMIDPubnativenetAdSessionContext
 typealias OMIDAdSessionConfigurationType = OMIDPubnativenetAdSessionConfiguration
+typealias OMIDVerificationScriptResourceType = OMIDPubnativenetVerificationScriptResource
 
 #elseif canImport(OMSDK_Smaato)
 import OMSDK_Smaato
@@ -25,6 +26,7 @@ typealias OMIDPartnerType = OMIDSmaatoPartner
 typealias OMIDAdSessionType = OMIDSmaatoAdSession
 typealias OMIDAdSessionContextType = OMIDSmaatoAdSessionContext
 typealias OMIDAdSessionConfigurationType = OMIDSmaatoAdSessionConfiguration
+typealias OMIDVerificationScriptResourceType = OMIDSmaatoVerificationScriptResource
 
 #else
 // OMSDK is not available in this build/test target.
@@ -44,6 +46,8 @@ final class HyBidOMSDKTest: XCTestCase {
     // Keeps UIWindows alive for the duration of each test so WKWebView navigation
     // callbacks fire reliably in headless CI simulators (no rendering context otherwise).
     private var windows: [UIWindow] = []
+    private var viewabilityMeasurementWasEnabled: Bool?
+    private var temporaryScriptURLs: [URL] = []
 
     // MARK: - Timeouts
 
@@ -67,7 +71,17 @@ final class HyBidOMSDKTest: XCTestCase {
     }
 
     override func tearDown() {
+        // Native ads queue their OM stop on main; let it run in this test, not a later one.
+        let mainQueueDrained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { mainQueueDrained.fulfill() }
+        wait(for: [mainQueueDrained], timeout: 5)
         windows.removeAll()
+        if let wasEnabled = viewabilityMeasurementWasEnabled {
+            makeViewabilityManager().viewabilityMeasurementEnabled = wasEnabled
+            viewabilityMeasurementWasEnabled = nil
+        }
+        temporaryScriptURLs.forEach { try? FileManager.default.removeItem(at: $0) }
+        temporaryScriptURLs.removeAll()
         super.tearDown()
     }
 
@@ -303,6 +317,58 @@ final class HyBidOMSDKTest: XCTestCase {
         return String(describing: type(of: adEventsObject))
     }
 
+    // MARK: - Native session helpers
+
+    @MainActor
+    private func makeActiveViewabilityManager() throws -> HyBidViewabilityManager {
+        #if !(canImport(OMSDK_Pubnativenet) || canImport(OMSDK_Smaato))
+        throw XCTSkip("OMSDK is not linked into this test target.")
+        #endif
+        let sdk = OMIDSDKType.shared
+        if !sdk.isActive {
+            XCTAssertTrue(sdk.activate(), "OMIDSDK.activate() returned false")
+        }
+        let viewabilityManager = makeViewabilityManager()
+        if viewabilityMeasurementWasEnabled == nil {
+            viewabilityMeasurementWasEnabled = viewabilityManager.viewabilityMeasurementEnabled
+        }
+        viewabilityManager.viewabilityMeasurementEnabled = true
+        try XCTSkipIf(viewabilityManager.partner == nil, "OMID partner is unavailable.")
+        try XCTSkipIf((viewabilityManager.getOMIDJS() ?? "").isEmpty, "OMID JS service is unavailable.")
+        return viewabilityManager
+    }
+
+    /// A local script, so the session never touches the network.
+    private func makeVerificationScriptResource() throws -> OMIDVerificationScriptResourceType {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hybid-omid-verification-\(UUID().uuidString).js")
+        try "(function () {})();".write(to: url, atomically: true, encoding: .utf8)
+        temporaryScriptURLs.append(url)
+        return try XCTUnwrap(OMIDVerificationScriptResourceType(url: url, vendorKey: "hybid-test-vendor", parameters: "{}"))
+    }
+
+    /// Event types reported while `action` runs. A trailing sentinel event flushes the reporting queue first.
+    @MainActor
+    private func reportedEventTypes(during action: () -> Void) -> [String] {
+        let config = HyBidSDKConfig.sharedConfig
+        let originalReporting = config.reporting
+        config.reporting = true
+        defer { config.reporting = originalReporting }
+
+        let reportingManager = HyBidReportingManager.sharedInstance
+        reportingManager.clearEvents()
+        action()
+        let sentinel = "omsdk_test_sentinel_\(UUID().uuidString)"
+        makeViewabilityManager().reportEvent(sentinel)
+
+        let deadline = Date().addingTimeInterval(5)
+        while !reportingManager.events.contains(where: { $0.eventType == sentinel }) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        let eventTypes = reportingManager.events.map { $0.eventType }
+        XCTAssertTrue(eventTypes.contains(sentinel), "Reporting queue did not flush.")
+        return eventTypes.filter { $0 != sentinel }
+    }
+
     // MARK: - Core behavior tests
 
     func test_getAdEvents_returnsNil_whenAdSessionIsNil() {
@@ -376,6 +442,55 @@ final class HyBidOMSDKTest: XCTestCase {
         XCTAssertFalse(firstEvents === secondEvents)
     }
 
+    @MainActor
+    func test_getAdEvents_reusesEachSessionsAdEvents_whenSessionsInterleave() throws {
+        let viewabilityManager = makeViewabilityManager()
+
+        let firstSession = try makeRealOMIDAdSession()
+        defer { firstSession.adSession.finish() }
+        let secondSession = try makeRealOMIDAdSession()
+        defer { secondSession.adSession.finish() }
+
+        let firstWrapper = makeAdSessionWrapper(with: firstSession.adSession as AnyObject)
+        let secondWrapper = makeAdSessionWrapper(with: secondSession.adSession as AnyObject)
+
+        let firstEvents = viewabilityManager.getAdEvents(firstWrapper) as AnyObject?
+        let secondEvents = viewabilityManager.getAdEvents(secondWrapper) as AnyObject?
+        let firstEventsAgain = viewabilityManager.getAdEvents(firstWrapper) as AnyObject?
+        let secondEventsAgain = viewabilityManager.getAdEvents(secondWrapper) as AnyObject?
+
+        XCTAssertNotNil(firstEvents)
+        XCTAssertNotNil(secondEvents)
+        XCTAssertTrue(firstEventsAgain === firstEvents, "First session lost its AdEvents after another session asked for its own.")
+        XCTAssertTrue(secondEventsAgain === secondEvents, "Second session lost its AdEvents after the first session asked again.")
+    }
+
+    @MainActor
+    func test_getAdEvents_doesNotKeepFinishedSessionAlive_afterWrapperIsReleased() throws {
+        let viewabilityManager = makeViewabilityManager()
+        weak var weakSession: OMIDAdSessionType?
+        var webView: WKWebView?
+
+        try autoreleasepool {
+            let session = try makeRealOMIDAdSession()
+            webView = session.webView
+            weakSession = session.adSession
+            let wrapper = makeAdSessionWrapper(with: session.adSession as AnyObject)
+            XCTAssertNotNil(viewabilityManager.getAdEvents(wrapper))
+            session.adSession.finish()
+        }
+        // The manager still caches the most recent session; a later ad would replace it.
+        viewabilityManager.adEvents = nil
+        viewabilityManager.omidAdSession = nil
+
+        let deadline = Date().addingTimeInterval(10)
+        while weakSession != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertNil(weakSession, "A finished OMID session is still alive after its wrapper was released.")
+        _ = webView
+    }
+
     func test_getAdEvents_returnsSameCachedInstance_underConcurrentAccess() {
         let cachedAdEvents = NSObject()
         let sessionObject = NSObject()
@@ -425,6 +540,22 @@ final class HyBidOMSDKTest: XCTestCase {
         let viewabilityManager = makeViewabilityManager()
         let typeName = try createAdEventsAndReturnTypeName(using: viewabilityManager)
         XCTAssertEqual(typeName, "OMIDSmaatoAdEvents")
+    }
+
+    func test_omsdkVersionConstant_matchesBundledPubnativenetFramework() throws {
+        guard let sdkClass = NSClassFromString("OMIDPubnativenetSDK") else {
+            throw XCTSkip("OMIDPubnativenetSDK is not linked in this build.")
+        }
+        let bundledVersion = Bundle(for: sdkClass).object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        XCTAssertEqual(HyBidConstants.HYBID_OMSDK_VERSION, bundledVersion)
+    }
+
+    func test_smaatoOmsdkVersionConstant_matchesBundledSmaatoFramework() throws {
+        guard let sdkClass = NSClassFromString("OMIDSmaatoSDK") else {
+            throw XCTSkip("OMIDSmaatoSDK is not linked in this build.")
+        }
+        let bundledVersion = Bundle(for: sdkClass).object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        XCTAssertEqual(HyBidConstants.SMAATO_OMSDK_VERSION, bundledVersion)
     }
 
     func test_sharedInstance_returnsSameInstance() {
@@ -557,5 +688,153 @@ final class HyBidOMSDKTest: XCTestCase {
         viewabilityManager.reportEvent("unit_test_event_reporting_enabled_swift")
 
         XCTAssertTrue(true) // coverage: exercises the reporting-enabled code path
+    }
+
+    // MARK: - Native display sessions
+
+    func test_getNativeDisplayAdSessionConfiguration_describesNativeDisplayCreative() throws {
+        try skipIfUnknownIntegrationType()
+
+        let configuration = try XCTUnwrap(makeViewabilityManager().getNativeDisplayAdSessionConfiguration() as? OMIDAdSessionConfigurationType)
+
+        XCTAssertEqual(configuration.creativeType, .nativeDisplay)
+        XCTAssertEqual(configuration.impressionType, .beginToRender)
+        XCTAssertEqual(configuration.impressionOwner, .nativeOwner)
+        XCTAssertEqual(configuration.mediaEventsOwner, .noneOwner)
+    }
+
+    @MainActor
+    func test_createOMIDAdSessionforNative_returnsNil_whenThereAreNoVerificationScripts() throws {
+        try skipIfUnknownIntegrationType()
+        _ = try makeActiveViewabilityManager()
+
+        var wrapper: HyBidOMIDAdSessionWrapper?
+        let eventTypes = reportedEventTypes {
+            wrapper = HyBidViewabilityNativeAdSession.sharedInstance().createOMIDAdSessionforNative(UIView(), withScript: NSMutableArray())
+        }
+
+        XCTAssertNil(wrapper, "OM SDK cannot create a native session without verification scripts.")
+        XCTAssertFalse(eventTypes.contains(EventType.AD_SESSION_INITIALIZED))
+    }
+
+    @MainActor
+    func test_createOMIDAdSessionforNative_createsNativeDisplaySession_withVerificationScript() throws {
+        try skipIfUnknownIntegrationType()
+        _ = try makeActiveViewabilityManager()
+        let view = UIView()
+        let scripts = NSMutableArray(object: try makeVerificationScriptResource())
+
+        var wrapper: HyBidOMIDAdSessionWrapper?
+        let eventTypes = reportedEventTypes {
+            wrapper = HyBidViewabilityNativeAdSession.sharedInstance().createOMIDAdSessionforNative(view, withScript: scripts)
+        }
+
+        let adSession = try XCTUnwrap(wrapper?.adSession as? OMIDAdSessionType)
+        defer { adSession.finish() }
+        XCTAssertEqual(adSession.configuration.creativeType, .nativeDisplay)
+        XCTAssertEqual(adSession.configuration.impressionOwner, .nativeOwner)
+        XCTAssertTrue(adSession.mainAdView === view)
+        XCTAssertTrue(eventTypes.contains(EventType.AD_SESSION_INITIALIZED))
+    }
+
+    // MARK: - HyBidNativeAd with a real OM session
+
+    /// Drives the real `HyBidViewabilityNativeAdSession`, not the recording fake used in HyBidNativeAdTests.
+    @MainActor
+    func test_nativeAd_startTracking_createsRealNativeDisplaySession_withInjectedScript() throws {
+        try skipIfUnknownIntegrationType()
+        _ = try makeActiveViewabilityManager()
+        let view = UIView()
+        let nativeAd = try XCTUnwrap(HyBidNativeAd(ad: nil))
+        nativeAd.omidVerificationScriptResources = [try makeVerificationScriptResource()]
+        defer { nativeAd.stopTracking() }
+
+        let eventTypes = reportedEventTypes {
+            nativeAd.startTrackingView(view, with: nil)
+        }
+
+        let adSession = try XCTUnwrap(nativeAd.omidAdSession?.adSession as? OMIDAdSessionType)
+        XCTAssertEqual(adSession.configuration.creativeType, .nativeDisplay)
+        XCTAssertEqual(adSession.configuration.impressionOwner, .nativeOwner)
+        XCTAssertTrue(adSession.mainAdView === view)
+        XCTAssertTrue(eventTypes.contains(EventType.AD_SESSION_INITIALIZED))
+        XCTAssertTrue(eventTypes.contains(EventType.AD_SESSION_STARTED))
+        XCTAssertTrue(eventTypes.contains(EventType.AD_SESSION_LOADED))
+
+        nativeAd.stopTracking()
+        XCTAssertNil(nativeAd.omidAdSession)
+    }
+
+    @MainActor
+    func test_nativeAd_startTrackingAnotherView_movesRealSessionToThatView() throws {
+        try skipIfUnknownIntegrationType()
+        _ = try makeActiveViewabilityManager()
+        let first = UIView()
+        let second = UIView()
+        let nativeAd = try XCTUnwrap(HyBidNativeAd(ad: nil))
+        nativeAd.omidVerificationScriptResources = [try makeVerificationScriptResource()]
+        defer { nativeAd.stopTracking() }
+        nativeAd.startTrackingView(first, with: nil)
+        let adSession = try XCTUnwrap(nativeAd.omidAdSession?.adSession as? OMIDAdSessionType)
+
+        nativeAd.startTrackingView(second, with: nil)
+
+        XCTAssertTrue((nativeAd.omidAdSession?.adSession as? OMIDAdSessionType) === adSession, "Re-tracking must keep the session.")
+        XCTAssertTrue(adSession.mainAdView === second)
+    }
+
+    @MainActor
+    func test_nativeAd_startTracking_createsNoSession_withoutScripts() throws {
+        try skipIfUnknownIntegrationType()
+        _ = try makeActiveViewabilityManager()
+        let nativeAd = try XCTUnwrap(HyBidNativeAd(ad: nil))
+        defer { nativeAd.stopTracking() }
+
+        let eventTypes = reportedEventTypes {
+            nativeAd.startTrackingView(UIView(), with: nil)
+        }
+
+        XCTAssertNil(nativeAd.omidAdSession, "Production passes no verification scripts, so OM SDK creates no native session.")
+        XCTAssertFalse(eventTypes.contains(EventType.AD_SESSION_INITIALIZED))
+    }
+
+    private final class NativeAdImpressionWaiter: NSObject, HyBidNativeAdDelegate {
+        let impression: XCTestExpectation
+        init(impression: XCTestExpectation) { self.impression = impression }
+        func nativeAd(_ nativeAd: HyBidNativeAd!, impressionConfirmedWith view: UIView!) { impression.fulfill() }
+        func nativeAdDidClick(_ nativeAd: HyBidNativeAd!) {}
+    }
+
+    @MainActor
+    func test_nativeAd_createsNoSession_whenViewabilityMeasurementIsOff_andStillConfirmsImpression() throws {
+        try skipIfUnknownIntegrationType()
+        // OM SDK is active with a partner and JS, so only the switch keeps the session from being created.
+        let viewabilityManager = try makeActiveViewabilityManager()
+        viewabilityManager.viewabilityMeasurementEnabled = false
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.isHidden = false
+        windows.append(window)
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        window.addSubview(view)
+        let nativeAd = try XCTUnwrap(HyBidNativeAd(ad: nil))
+        nativeAd.omidVerificationScriptResources = [try makeVerificationScriptResource()]
+        let publisher = NativeAdImpressionWaiter(impression: expectation(description: "impression confirmed to the publisher"))
+        defer { nativeAd.stopTracking() }
+
+        let eventTypes = reportedEventTypes {
+            nativeAd.startTrackingView(view, with: publisher)
+            XCTAssertNil(nativeAd.omidAdSession)
+            wait(for: [publisher.impression], timeout: 10)
+            nativeAd.stopTracking()
+        }
+
+        let omEventTypes: Set<String> = [
+            EventType.AD_SESSION_INITIALIZED,
+            EventType.AD_SESSION_STARTED,
+            EventType.AD_SESSION_LOADED,
+            EventType.OMID_IMPRESSION,
+            EventType.AD_SESSION_STOPPED
+        ]
+        XCTAssertEqual(eventTypes.filter { omEventTypes.contains($0) }, [])
     }
 }

@@ -250,6 +250,76 @@ final class HyBidInterruptionHandlerTests: XCTestCase {
         XCTAssertEqual(mockEndcard.adHasFocusCallCount, 1, "Ad resumes once the feedback view is dismissed")
     }
 
+    // MARK: - VMI-1821: StoreKit page that never showed
+
+    func test_productViewControllerDidNotShow_givesOverlayFocusBack() {
+        let mockOverlay = MockInterruptionDelegate()
+        handler.overlappingElementDelegate = mockOverlay
+        handler.activateContext(.vastPlayer, with: mockVAST)
+
+        handler.productViewControllerDidNotShow()
+
+        XCTAssertEqual(mockOverlay.adHasFocusCallCount, 1, "The overlay hid for a page that never showed, so it must show again")
+        XCTAssertEqual(mockVAST.adHasFocusCallCount, 0, "The ad was never paused for the page, so it must not be resumed")
+    }
+
+    func test_productViewControllerDidNotShow_withOtherInterruption_waitsForItToEnd() {
+        let mockOverlay = MockInterruptionDelegate()
+        handler.overlappingElementDelegate = mockOverlay
+        handler.adFeedbackViewDidShow()
+        mockOverlay.reset()
+
+        handler.productViewControllerDidNotShow()
+        XCTAssertEqual(mockOverlay.adHasFocusCallCount, 0, "The feedback view is still on screen, so the overlay must stay hidden")
+
+        handler.adFeedbackViewDidDismiss()
+        XCTAssertEqual(mockOverlay.adHasFocusCallCount, 1)
+    }
+
+    func test_hasAdScreenOnTop_onlyAppInBackground_isFalse() {
+        postWillResignActive()
+        defer { postDidBecomeActive() }
+
+        XCTAssertFalse(handler.hasAdScreenOnTop())
+    }
+
+    func test_hasAdScreenOnTop_feedbackViewShownThenDismissed_isTrueOnlyWhileShown() {
+        handler.adFeedbackViewDidShow()
+        XCTAssertTrue(handler.hasAdScreenOnTop())
+
+        handler.adFeedbackViewDidDismiss()
+        XCTAssertFalse(handler.hasAdScreenOnTop())
+    }
+
+    // MARK: - Handler created after the app left (first use in the background): the return must still give the focus back
+
+    func test_createdInBackground_didBecomeActive_deliversAdHasFocus() {
+        let lateHandler = HyBidInterruptionHandler(applicationState: .background)
+        lateHandler.activateContext(.vastPlayer, with: mockVAST)
+
+        postDidBecomeActive()
+
+        XCTAssertEqual(mockVAST.adHasFocusCallCount, 1, "An ad paused in the background must resume when the app returns")
+    }
+
+    func test_createdWhileInactive_didBecomeActive_deliversAdHasFocus() {
+        let lateHandler = HyBidInterruptionHandler(applicationState: .inactive)
+        lateHandler.activateContext(.vastPlayer, with: mockVAST)
+
+        postDidBecomeActive()
+
+        XCTAssertEqual(mockVAST.adHasFocusCallCount, 1)
+    }
+
+    func test_createdWhileActive_didBecomeActive_deliversNoFocus() {
+        let activeHandler = HyBidInterruptionHandler(applicationState: .active)
+        activeHandler.activateContext(.vastPlayer, with: mockVAST)
+
+        postDidBecomeActive()
+
+        XCTAssertEqual(mockVAST.adHasFocusCallCount, 0, "Nothing interrupted the ad, so there is no focus to give back")
+    }
+
     // MARK: - Helpers
 
     private func postWillResignActive() {

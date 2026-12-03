@@ -36,6 +36,34 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
 //- (HyBidCustomEndcardDisplayBehaviour)customEndcardDisplayBehaviourFromString:(NSString *)string;
 @end
 
+// Fulfils the expectation for each request sent to the error pixel host and answers it with an empty 200.
+static NSString *const kErrorPixelHost = @"vmi1842-error-pixel.test";
+static XCTestExpectation *errorPixelSent = nil;
+
+@interface HyBidErrorPixelCountingURLProtocol : NSURLProtocol
+@end
+
+@implementation HyBidErrorPixelCountingURLProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    return [request.URL.host isEqualToString:kErrorPixelHost];
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+
+- (void)startLoading {
+    @synchronized ([HyBidErrorPixelCountingURLProtocol class]) { [errorPixelSent fulfill]; }
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocolDidFinishLoading:self];
+}
+
+- (void)stopLoading {}
+
+@end
+
 @interface HyBidAdRequestCaptureDelegate : NSObject <HyBidAdRequestDelegate>
 @property (nonatomic, strong) XCTestExpectation *expectation;
 @property (nonatomic, strong) HyBidAd *ad;
@@ -253,7 +281,7 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
     XCTAssertEqual(delegate.ad.assetGroupID.integerValue, VAST_INTERSTITIAL);
     XCTAssertTrue([delegate.ad.vast containsString:@"<VAST"]);
     XCTAssertGreaterThan(delegate.ad.customEndCardData.length, 0);
-    [verifyCount(eventProcessor, never()) sendVASTUrls:anything() withType:HyBidVASTParserErrorURL];
+    [[verifyCount(eventProcessor, never()) withMatcher:anything() forArgument:2] sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:0];
 }
 
 - (void)test_networkResponse_withInvalidJSONContainingVASTMarkup_shouldReturnParseErrorWithoutVASTErrorBeacon {
@@ -267,7 +295,7 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
 
     XCTAssertNil(delegate.ad);
     XCTAssertEqual(delegate.error.code, HyBidErrorCodeParse);
-    [verifyCount(eventProcessor, never()) sendVASTUrls:anything() withType:HyBidVASTParserErrorURL];
+    [[verifyCount(eventProcessor, never()) withMatcher:anything() forArgument:2] sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:0];
 }
 
 - (void)test_networkResponse_withNonUTF8Body_shouldReturnParseError {
@@ -295,8 +323,182 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
     [self waitForRequestDelegate:delegate];
 
     XCTAssertEqual(delegate.error.code, HyBidErrorCodeNullAd);
-    [verifyCount(eventProcessor, times(1)) sendVASTUrls:@[kPlainVASTErrorTagURL]
-                                             withType:HyBidVASTParserErrorURL];
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[kPlainVASTErrorTagURL]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1861: a Wrapper whose target is an empty VAST with a root Error reports 303 to that Error and to the Wrapper.
+- (void)test_injectedResponse_withWrapperToEmptyVASTWithRootError_sends303ToRootErrorAndWrapper {
+    HyBidVASTEventProcessor *eventProcessor = [self primedNetworkResponseContextWithMockedEventProcessor];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    [kPlainVASTWithoutAds writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [self addTeardownBlock:^{ [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; }];
+    NSString *wrapper = [NSString stringWithFormat:@"<VAST version=\"4.2\"><Ad id=\"w\"><Wrapper><AdSystem>Test</AdSystem>"
+                         "<VASTAdTagURI>%@</VASTAdTagURI>"
+                         "<Error><![CDATA[https://example.com/wrapper/error?reason=[ERRORCODE]]]></Error>"
+                         "</Wrapper></Ad></VAST>", [NSURL fileURLWithPath:path].absoluteString];
+
+    HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:@"Wrapper to empty VAST fails"];
+
+    [self.adRequest processResponseWithJSON:wrapper];
+    [self waitForRequestDelegate:delegate];
+
+    XCTAssertNil(delegate.ad);
+    // VMI-1914: a no-fill, the same code as a VAST without an Ad that is not wrapped.
+    XCTAssertEqual(delegate.error.code, HyBidErrorCodeNullAd);
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[kPlainVASTErrorTagURL, @"https://example.com/wrapper/error?reason=[ERRORCODE]"]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1914: a Wrapper whose target is the given document.
+- (NSString *)wrapperToFileWithContent:(NSString *)content {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    NSError *writeError = nil;
+    XCTAssertTrue([content writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeError], @"%@", writeError);
+    [self addTeardownBlock:^{ [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; }];
+    return [NSString stringWithFormat:@"<VAST version=\"4.2\"><Ad id=\"w\"><Wrapper><AdSystem>Test</AdSystem>"
+            "<VASTAdTagURI>%@</VASTAdTagURI>"
+            "<Error><![CDATA[https://example.com/wrapper/error?reason=[ERRORCODE]]]></Error>"
+            "</Wrapper></Ad></VAST>", [NSURL fileURLWithPath:path].absoluteString];
+}
+
+- (void)verifyWrapperToFileWithContent:(NSString *)content failsWithCode:(NSInteger)code sendingErrorCode:(HyBidVASTErrorCode)errorCode {
+    HyBidVASTEventProcessor *eventProcessor = [self primedNetworkResponseContextWithMockedEventProcessor];
+    HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:content];
+
+    [self.adRequest processResponseWithJSON:[self wrapperToFileWithContent:content]];
+    [self waitForRequestDelegate:delegate];
+
+    XCTAssertNil(delegate.ad, @"%@", content);
+    XCTAssertEqual(delegate.error.code, code, @"%@", content);
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[@"https://example.com/wrapper/error?reason=[ERRORCODE]"]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:errorCode];
+}
+
+// VMI-1914: an empty answer (HTTP 204 or an empty 200) is a no-fill for the publisher, not a parse error.
+- (void)test_injectedResponse_withWrapperToEmptyBody_failsWithNullAdAndSends303 {
+    [self verifyWrapperToFileWithContent:@"" failsWithCode:HyBidErrorCodeNullAd sendingErrorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1914: a chain of two Wrappers ending in an empty answer is a no-fill too, both Wrappers get 303.
+- (void)test_injectedResponse_withTwoWrappersToEmptyBody_failsWithNullAdAndSends303ToBoth {
+    HyBidVASTEventProcessor *eventProcessor = [self primedNetworkResponseContextWithMockedEventProcessor];
+    NSString *innerWrapper = [[self wrapperToFileWithContent:@""] stringByReplacingOccurrencesOfString:@"/wrapper/error" withString:@"/inner/error"];
+    HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:@"Two Wrappers to empty body fail"];
+
+    [self.adRequest processResponseWithJSON:[self wrapperToFileWithContent:innerWrapper]];
+    [self waitForRequestDelegate:delegate];
+
+    XCTAssertNil(delegate.ad);
+    XCTAssertEqual(delegate.error.code, HyBidErrorCodeNullAd);
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[@"https://example.com/wrapper/error?reason=[ERRORCODE]", @"https://example.com/inner/error?reason=[ERRORCODE]"]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1914: VAST 4.x No Ad Response, a target with neither Ad nor Error is a no-fill like one with only an Error.
+- (void)test_injectedResponse_withWrapperToVASTWithoutAd_failsWithNullAdAndSends303 {
+    [self verifyWrapperToFileWithContent:@"<VAST version=\"4.2\"></VAST>" failsWithCode:HyBidErrorCodeNullAd sendingErrorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1914: an HTML page that is valid XML answered with 200 has no Ad either. Valid XML that isn't VAST is no VAST
+// response after a Wrapper (303).
+- (void)test_injectedResponse_withWrapperToHTMLPage_failsWithNullAdAndSends303 {
+    [self verifyWrapperToFileWithContent:@"<html><head><title>Error</title></head><body><h1>Service unavailable</h1></body></html>" failsWithCode:HyBidErrorCodeNullAd sendingErrorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+// VMI-1914: a typical HTML error page is not valid XML (doctype, unclosed <meta> and <br>), so it stays a parse error.
+- (void)test_injectedResponse_withWrapperToTypicalHTMLPage_failsWithParseErrorAndSends100 {
+    [self verifyWrapperToFileWithContent:@"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Error</title></head>"
+                                          "<body><h1>Service unavailable</h1><br>Please try again later.</body></html>"
+                           failsWithCode:HyBidErrorCodeParse sendingErrorCode:HyBidVASTErrorCodeXMLParse];
+}
+
+// VMI-1914: a target with an <Ad> that holds nothing is invalid VAST, not a no-fill. Like any other Ad the player can't
+// play, the request loads and the player sends 101 (VMI-1913), so the parser sends nothing here.
+- (void)test_injectedResponse_withWrapperToEmptyAd_loadsWithoutAParserErrorPixel {
+    HyBidVASTEventProcessor *eventProcessor = [self primedNetworkResponseContextWithMockedEventProcessor];
+    HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:@"Wrapper to empty Ad loads"];
+
+    [self.adRequest processResponseWithJSON:[self wrapperToFileWithContent:@"<VAST version=\"4.2\"><Ad id=\"x\"></Ad></VAST>"]];
+    [self waitForRequestDelegate:delegate];
+
+    XCTAssertNotNil(delegate.ad);
+    XCTAssertNil(delegate.error);
+    [verifyCount(eventProcessor, never()) sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
+}
+
+- (void)test_injectedResponse_withWrapperToBrokenXML_stillFailsWithParseErrorAndSends100 {
+    [self verifyWrapperToFileWithContent:@"<VAST version=\"4.2\"><Ad>" failsWithCode:HyBidErrorCodeParse sendingErrorCode:HyBidVASTErrorCodeXMLParse];
+}
+
+// VMI-1842: a Wrapper target that can't be loaded sends 300 to the Wrapper on the ad request path and fails the request.
+- (void)test_injectedResponse_withWrapperToMissingTarget_sends300ToWrapper {
+    HyBidVASTEventProcessor *eventProcessor = [self primedNetworkResponseContextWithMockedEventProcessor];
+    NSString *missing = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString]].absoluteString;
+    NSString *wrapper = [NSString stringWithFormat:@"<VAST version=\"4.2\"><Ad id=\"w\"><Wrapper><AdSystem>Test</AdSystem>"
+                         "<VASTAdTagURI>%@</VASTAdTagURI>"
+                         "<Error><![CDATA[https://example.com/wrapper/error?reason=[ERRORCODE]]]></Error>"
+                         "</Wrapper></Ad></VAST>", missing];
+
+    HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:@"Wrapper to missing target fails"];
+
+    [self.adRequest processResponseWithJSON:wrapper];
+    [self waitForRequestDelegate:delegate];
+
+    XCTAssertNil(delegate.ad);
+    XCTAssertEqual(delegate.error.code, HyBidErrorVASTParserNoAdResponse);
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[@"https://example.com/wrapper/error?reason=[ERRORCODE]"]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:HyBidVASTErrorCodeWrapperGeneral];
+}
+
+// VMI-1842: the same failing Wrapper loaded again reports its Error URL again. Error pixels are not de-duplicated:
+// the de-duplication list is only cleared when a player is made, and none is made when the ad request fails.
+- (void)test_injectedResponse_withSameWrapperToMissingTargetTwice_sendsErrorPixelEachTime {
+    XCTestExpectation *sent = [self expectationWithDescription:@"Error pixel sent on each load"];
+    sent.expectedFulfillmentCount = 2;
+    sent.assertForOverFulfill = YES;
+    @synchronized ([HyBidErrorPixelCountingURLProtocol class]) { errorPixelSent = sent; }
+    [NSURLProtocol registerClass:[HyBidErrorPixelCountingURLProtocol class]];
+    [self addTeardownBlock:^{
+        [NSURLProtocol unregisterClass:[HyBidErrorPixelCountingURLProtocol class]];
+        @synchronized ([HyBidErrorPixelCountingURLProtocol class]) { errorPixelSent = nil; }
+    }];
+    [HyBidVASTTracker cleanTriggeredTrackersList];
+
+    NSString *missing = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString]].absoluteString;
+    NSString *wrapper = [NSString stringWithFormat:@"<VAST version=\"4.2\"><Ad id=\"w\"><Wrapper><AdSystem>Test</AdSystem>"
+                         "<VASTAdTagURI>%@</VASTAdTagURI>"
+                         "<Error><![CDATA[https://%@/error?c=[ERRORCODE]&id=%@]]></Error>"
+                         "</Wrapper></Ad></VAST>", missing, kErrorPixelHost, [NSUUID UUID].UUIDString];
+
+    for (NSInteger load = 1; load <= 2; load++) {
+        self.adRequest = [[HyBidAdRequest alloc] init];
+        [self.adRequest setValue:[NSDate date] forKey:@"startTime"];
+        HyBidAdRequestCaptureDelegate *delegate = [self attachedCaptureDelegateWithDescription:[NSString stringWithFormat:@"Load %ld fails", (long)load]];
+
+        [self.adRequest processResponseWithJSON:wrapper];
+        [self waitForRequestDelegate:delegate];
+        XCTAssertNil(delegate.ad);
+    }
+    [self waitForExpectations:@[sent] timeout:5.0];
+}
+
+// VMI-1842: only parser Error URLs skip the de-duplication. The player's Error URLs stay de-duplicated per player (VMI-1265).
+- (void)test_triggeredTrackers_deduplicateErrorButNotParserError {
+    [HyBidVASTTracker cleanTriggeredTrackersList];
+    [self addTeardownBlock:^{ [HyBidVASTTracker cleanTriggeredTrackersList]; }];
+    NSString *url = [NSString stringWithFormat:@"https://%@/error?c=300&id=%@", kErrorPixelHost, [NSUUID UUID].UUIDString];
+
+    [[[HyBidVASTTracker alloc] initWithType:@"Error" url:url beaconName:nil] addToTriggeredTrackersList];
+    [[[HyBidVASTTracker alloc] initWithType:HyBidVASTTracker.parserErrorType url:url beaconName:nil] addToTriggeredTrackersList];
+
+    XCTAssertFalse([[[HyBidVASTTracker alloc] initWithType:@"Error" url:url beaconName:nil] shouldBeTriggered]);
+    XCTAssertTrue([[[HyBidVASTTracker alloc] initWithType:HyBidVASTTracker.parserErrorType url:url beaconName:nil] shouldBeTriggered]);
 }
 
 #pragma mark - injected response classification tests
@@ -316,7 +518,7 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
     XCTAssertNotNil(delegate.ad);
     XCTAssertNil(delegate.error);
     XCTAssertEqual(delegate.ad.assetGroupID.integerValue, VAST_INTERSTITIAL);
-    [verifyCount(eventProcessor, never()) sendVASTUrls:anything() withType:HyBidVASTParserErrorURL];
+    [[verifyCount(eventProcessor, never()) withMatcher:anything() forArgument:2] sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:0];
 }
 
 - (void)test_injectedResponse_withPlainVASTContainingNoAds_shouldTakeTheVASTBranch {
@@ -328,8 +530,9 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
     [self waitForRequestDelegate:delegate];
 
     XCTAssertEqual(delegate.error.code, HyBidErrorCodeNullAd);
-    [verifyCount(eventProcessor, times(1)) sendVASTUrls:@[kPlainVASTErrorTagURL]
-                                             withType:HyBidVASTParserErrorURL];
+    [verifyCount(eventProcessor, times(1)) sendVASTErrorUrls:@[kPlainVASTErrorTagURL]
+                                                  withType:HyBidVASTParserErrorURL
+                                                 errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
 }
 
 // VMI-1706: a body starting with "<" but with no lossless UTF-8 form must not hand nil data to HyBidVASTModel.
@@ -348,7 +551,7 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
 
     XCTAssertNil(delegate.ad);
     XCTAssertEqual(delegate.error.code, HyBidErrorCodeParse);
-    [verifyCount(eventProcessor, never()) sendVASTUrls:anything() withType:HyBidVASTParserErrorURL];
+    [[verifyCount(eventProcessor, never()) withMatcher:anything() forArgument:2] sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:0];
 }
 
 // VMI-1706: the OpenRTB branch must not hand the nil data of an unencodable body to NSJSONSerialization.
@@ -380,7 +583,7 @@ static NSString *const kPlainVASTWithoutAds = @"<VAST version=\"4.1\"><Error><![
 
     XCTAssertNil(delegate.ad);
     XCTAssertEqual(delegate.error.code, HyBidErrorCodeParse);
-    [verifyCount(eventProcessor, never()) sendVASTUrls:anything() withType:HyBidVASTParserErrorURL];
+    [[verifyCount(eventProcessor, never()) withMatcher:anything() forArgument:2] sendVASTErrorUrls:anything() withType:HyBidVASTParserErrorURL errorCode:0];
 }
 
 #pragma mark - elapsedTimeSince tests

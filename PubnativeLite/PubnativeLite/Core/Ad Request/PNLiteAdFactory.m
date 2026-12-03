@@ -41,6 +41,26 @@
                                          isRewarded:(BOOL)isRewarded
                                      isUsingOpenRTB:(BOOL)isUsingOpenRTB
                                 mediationVendorName: (NSString*) mediationVendorName{
+    return [self createAdRequestWithZoneID:zoneID
+                              withAppToken:apptoken
+                                withAdSize:adSize
+                withSupportedAPIFrameworks:supportedAPIFrameworks
+                       withIntegrationType:integrationType
+                                isRewarded:isRewarded
+                            isUsingOpenRTB:isUsingOpenRTB
+                       mediationVendorName:mediationVendorName
+                         mediationAdUnitID:nil];
+}
+
+- (PNLiteAdRequestModel *)createAdRequestWithZoneID:(NSString *)zoneID
+                                       withAppToken:(NSString *)apptoken
+                                         withAdSize:(HyBidAdSize *)adSize
+                         withSupportedAPIFrameworks:(NSArray<NSString *> *)supportedAPIFrameworks
+                                withIntegrationType:(IntegrationType)integrationType
+                                         isRewarded:(BOOL)isRewarded
+                                     isUsingOpenRTB:(BOOL)isUsingOpenRTB
+                                mediationVendorName: (NSString*) mediationVendorName
+                                  mediationAdUnitID: (NSString*) mediationAdUnitID{
     self.adRequestModel = [[PNLiteAdRequestModel alloc] init];
     self.adRequestModel.requestParameters[HyBidRequestParameter.zoneId] = zoneID;
     if (apptoken) {
@@ -50,6 +70,11 @@
     }
     if (mediationVendorName) {
         self.mediationVendor = mediationVendorName;
+    }
+    NSString *trimmedMediationAdUnitID = [HyBidStringUtils safeTrimInValue:mediationAdUnitID
+                                                              characterSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([trimmedMediationAdUnitID length] != 0) {
+        self.adRequestModel.requestParameters[HyBidRequestParameter.mediationAdUnitId] = trimmedMediationAdUnitID;
     }
     self.adRequestModel.requestParameters[HyBidRequestParameter.os] = [HyBidSettings sharedInstance].os;
     self.adRequestModel.requestParameters[HyBidRequestParameter.osVersion] = [HyBidSettings sharedInstance].osVersion;
@@ -209,16 +234,14 @@
         [self setDefaultAssetFields:self.adRequestModel];
     }
     
+    [[HyBidSessionManager sharedInstance] refreshSession];
     NSString *sessionDuration = [[HyBidSessionManager sharedInstance] sessionDuration];
     if (sessionDuration && [sessionDuration length] != 0){
         self.adRequestModel.requestParameters[HyBidRequestParameter.sessionDuration] = sessionDuration;
     }
     
-    NSDictionary *impressionDepth = [[HyBidSessionManager sharedInstance] safeImpressionCounter];
-    if (impressionDepth && [impressionDepth count] != 0) {
-        NSString *value = impressionDepth[zoneID];
-        self.adRequestModel.requestParameters[HyBidRequestParameter.impressionDepth] = [NSString stringWithFormat:@"%@", value];
-    }
+    NSInteger impressionDepth = [[HyBidSessionManager sharedInstance] impressionDepthWithZoneID:zoneID];
+    self.adRequestModel.requestParameters[HyBidRequestParameter.impressionDepth] = [@(impressionDepth) stringValue];
     
     NSString *ageOfApp = [[HyBidSessionManager sharedInstance] getAgeOfApp];
     if (ageOfApp != nil){

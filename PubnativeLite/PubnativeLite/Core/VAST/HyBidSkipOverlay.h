@@ -30,5 +30,8 @@
 @property (nonatomic) BOOL isCloseButtonShown;
 @property (nonatomic) BOOL shouldShowSkipButton;
 @property (nonatomic, strong) NSNumber *touchSize;
+// Not drawn and does nothing, but still takes the tap, so a tap where it is does not reach the ad under it.
+// A hidden or see-through view lets the tap fall through (VMI-1930: the X during an SKOverlay presentation)
+@property (nonatomic, assign, getter=isInert) BOOL inert;
 
 @end

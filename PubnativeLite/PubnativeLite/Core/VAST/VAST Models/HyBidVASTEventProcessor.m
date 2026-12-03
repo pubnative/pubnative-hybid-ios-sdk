@@ -5,9 +5,11 @@
 //
 
 #import "HyBidVASTEventProcessor.h"
+#import "HyBidVASTEventProcessor+Internal.h"
 #import "HyBidWebBrowserUserAgentInfo.h"
 #import "HyBidViewabilityNativeVideoAdSession.h"
 #import "PNLiteData.h"
+#import "HyBidStringUtils.h"
 
 #if __has_include(<HyBid/HyBid-Swift.h>)
     #import <UIKit/UIKit.h>
@@ -24,6 +26,8 @@
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *eventsDictionary;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *progressEvents;
 @property(nonatomic, weak) NSObject<HyBidVASTEventProcessorDelegate> *delegate;
+
+- (void)sendVASTUrls:(NSArray *)urls trackingType:(NSString *)trackingType reportedTrackerType:(NSString *)reportedTrackerType;
 
 @end
 
@@ -170,11 +174,15 @@
         case HyBidVASTImpressionURL: trackingType = @"Impression"; break;
         case HyBidVASTClickTrackingURL: trackingType = @"ClickTracking"; break;
         case HyBidVASTIconClickTrackingURL: trackingType = @"IconClickTracking"; break;
-        case HyBidVASTParserErrorURL: trackingType = @"ParserError"; break;
+        case HyBidVASTParserErrorURL: trackingType = HyBidVASTTracker.parserErrorType; break;
         case HyBidVASTErrorURL: trackingType = @"Error"; break;
         default: trackingType = @"HTTP request to URL"; break;
     }
     
+    [self sendVASTUrls:urls trackingType:trackingType reportedTrackerType:trackingType];
+}
+
+- (void)sendVASTUrls:(NSArray *)urls trackingType:(NSString *)trackingType reportedTrackerType:(NSString *)reportedTrackerType {
     for (NSString *stringURL in urls) {
         
         if (!stringURL || [stringURL isKindOfClass:[NSNull class]]) { continue; }
@@ -185,12 +193,25 @@
 
         if (urlString.length == 0) { continue; }
         
-        [self sendTrackingRequest:urlString trackingType:trackingType];
+        if ([reportedTrackerType isEqualToString:trackingType]) {
+            [self sendTrackingRequest:urlString trackingType:trackingType];
+        } else {
+            [self sendTrackingRequest:urlString trackingType:trackingType beaconTrackerName:nil reportedTrackerType:reportedTrackerType];
+        }
 
         [HyBidLogger debugLogFromClass:NSStringFromClass([self class])
                              fromMethod:NSStringFromSelector(_cmd)
                             withMessage:[@"Sent http request to url: " stringByAppendingString:urlString]];
     }
+}
+
+- (void)sendVASTErrorUrls:(NSArray *)urls withType:(HyBidVASTUrlType)type errorCode:(HyBidVASTErrorCode)errorCode {
+    NSMutableArray<NSString *> *errorURLs = [NSMutableArray arrayWithCapacity:urls.count];
+    for (id url in urls) {
+        if (![url isKindOfClass:[NSString class]]) { continue; }
+        [errorURLs addObject:[HyBidStringUtils errorURLByReplacingErrorCodeMacro:(NSString *)url withCode:errorCode]];
+    }
+    [self sendVASTUrls:errorURLs withType:type];
 }
 
 - (void)setCustomEvents:(NSArray<HyBidVASTTracking *> *)events
@@ -203,6 +224,10 @@
 }
 
 - (void)sendTrackingRequest:(NSString *)url trackingType:(NSString *)vastTrackerType beaconTrackerName:(NSString *)beaconTrackerName {
+    [self sendTrackingRequest:url trackingType:vastTrackerType beaconTrackerName:beaconTrackerName reportedTrackerType:vastTrackerType];
+}
+
+- (void)sendTrackingRequest:(NSString *)url trackingType:(NSString *)vastTrackerType beaconTrackerName:(NSString *)beaconTrackerName reportedTrackerType:(NSString *)reportedTrackerType {
     dispatch_queue_t sendTrackRequestQueue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
     dispatch_async(sendTrackRequestQueue, ^{
         
@@ -223,13 +248,13 @@
                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
              
                 NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *)response;
-                NSString *vastTrackerValue = [NSString stringWithFormat:@"%@ - %ld", vastTrackerType, (long)httpResponse.statusCode];
+                NSString *vastTrackerValue = [NSString stringWithFormat:@"%@ - %ld", reportedTrackerType, (long)httpResponse.statusCode];
 
                 NSMutableDictionary* vastTrackerProperties = [NSMutableDictionary new];
                 [vastTrackerProperties setObject: vastTrackerValue forKey: @"type"];
                 [vastTrackerProperties setObject: @{PNLiteData.url : url} forKey: @"data"];
                 
-                HyBidReportingVASTTracker *reportingVASTTracker = [[HyBidReportingVASTTracker alloc] initWith:vastTrackerType properties:vastTrackerProperties];
+                HyBidReportingVASTTracker *reportingVASTTracker = [[HyBidReportingVASTTracker alloc] initWith:reportedTrackerType properties:vastTrackerProperties];
                 if ([HyBidSDKConfig sharedConfig].reporting) {
                     [[HyBid reportingManager] reportVASTTrackerFor:reportingVASTTracker];
                 }
@@ -251,6 +276,14 @@
         });
         
     });
+}
+
+@end
+
+@implementation HyBidVASTEventProcessor (CompanionClickTracking)
+
+- (void)sendCompanionClickTrackingURLs:(NSArray<NSString *> *)urls {
+    [self sendVASTUrls:urls trackingType:HyBidReportingVASTTrackerType.CLICK_TRACKING reportedTrackerType:HyBidReportingVASTTrackerType.COMPANION_CLICK_TRACKING];
 }
 
 @end

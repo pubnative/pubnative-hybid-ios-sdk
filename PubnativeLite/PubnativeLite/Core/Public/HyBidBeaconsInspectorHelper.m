@@ -16,6 +16,7 @@
 #import "HyBidVASTCompanion.h"
 #import "HyBidVASTCompanionAds.h"
 #import "HyBidVASTCompanionClickThrough.h"
+#import "HyBidVASTCompanionClickTracking.h"
 #import "HyBidVASTCreative.h"
 #import "HyBidVASTImpression.h"
 #import "HyBidVASTLinear.h"
@@ -43,6 +44,7 @@ static NSString *const kVASTZoneID = @"6";
 static NSString *const kVASTTrackerImpression = @"Impression";
 static NSString *const kVASTTrackerClickTracking = @"ClickTracking";
 static NSString *const kVASTTrackerClickThrough = @"ClickThrough";
+static NSString *const kVASTTrackerCompanionClickTracking = @"CompanionClickTracking";
 static NSString *const kVASTTrackerCompanionClickThrough =
     @"CompanionClickThrough";
 
@@ -193,7 +195,9 @@ static NSString *const kVASTTrackerCompanionClickThrough =
                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                  NSMutableArray<NSDictionary<NSString *, id> *> *items =
                      [NSMutableArray array];
-                 NSArray *vastArray = [model.vastArray copy];
+                 // A chain that fails (e.g. a Wrapper target that can't be loaded) has no model, but the
+                 // documents it got to still hold beacons worth showing.
+                 NSArray *vastArray = model ? [model.vastArray copy] : [parser.vastArray copy];
 
                  if (![vastArray isKindOfClass:[NSArray class]] ||
                      vastArray.count == 0) {
@@ -224,7 +228,8 @@ static NSString *const kVASTTrackerCompanionClickThrough =
                        continue;
                      }
                      HyBidVASTAd *vastAd = [[HyBidVASTAd alloc]
-                         initWithXMLElement:(HyBidXMLElementEx *)result];
+                         initWithXMLElement:(HyBidXMLElementEx *)result
+                                vastVersion:[root attribute:@"version"]];
                      HyBidVASTAdWrapper *wrapper = [vastAd wrapper];
                      HyBidVASTAdInline *inLine = [vastAd inLine];
                      if (wrapper) {
@@ -330,6 +335,17 @@ static NSString *const kVASTTrackerCompanionClickThrough =
     HyBidVASTCompanionAds *companionAds = [creative companionAds];
     if (companionAds) {
       for (HyBidVASTCompanion *companion in [companionAds companions]) {
+        for (HyBidVASTCompanionClickTracking *clickTracking in
+             [companion companionClickTracking]) {
+          NSString *content = [clickTracking content];
+          if (content.length) {
+            [items addObject:@{
+              kBeaconKeyType : kVASTTrackerCompanionClickTracking,
+              kBeaconKeyUrl : content,
+              kBeaconKeyJs : [NSNull null]
+            }];
+          }
+        }
         HyBidVASTTrackingEvents *compEvents = [companion trackingEvents];
         NSArray<HyBidVASTTracking *> *compTrackingList = [compEvents events];
         for (HyBidVASTTracking *tracking in compTrackingList) {

@@ -12,6 +12,8 @@ public class HyBidSessionManager: NSObject {
     private let serialQueue = DispatchQueue(label: "com.verve.HyBid.serialQueueSessionManager")
     private var _impressionCounter: [String: Int] = [:]
     private var _sessionDuration: String = ""
+    private static let biddingZoneID = ""
+    private static let sessionTimeout: TimeInterval = 30 * 60
 
     @objc public var impressionCounter: [String: Int] {
         get { serialQueue.sync { return self._impressionCounter } }
@@ -28,34 +30,71 @@ public class HyBidSessionManager: NSObject {
     @objc public var safeImpressionCounter: [String: Int] {
         return self.impressionCounter
     }
-    
+
     @objc
-    public func setStartSession() {
-        let startTime = Date(timeIntervalSince1970: TimeInterval(Date().timeIntervalSince1970))
-        UserDefaults.standard.set(startTime, forKey: Common.START_SESSION_TIMESTAMP)
+    public func impressionDepth(zoneID: String?) -> Int {
+        return self.impressionCounter[Self.counterKey(zoneID: zoneID)] ?? 0
+    }
+
+    private static func counterKey(zoneID: String?) -> String {
+        guard let zoneID = zoneID, !zoneID.isEmpty else { return biddingZoneID }
+        return zoneID
     }
     
     @objc
-    public func updateSession(zoneID: String) {
+    public func setStartSession() {
+        UserDefaults.standard.set(Date(), forKey: Common.START_SESSION_TIMESTAMP)
+    }
+
+    /// Applies the session boundary and refreshes `sessionDuration` before an ad request reads it.
+    @objc
+    public func refreshSession() {
+        serialQueue.sync {
+            let now = Date()
+            self.startNewSessionIfInactive(now: now)
+            self.markActivity(now: now)
+        }
+    }
+
+    @objc
+    public func updateSession(zoneID: String?) {
         serialQueue.sync {
             self.updateSessionOnQueue(zoneID: zoneID)
         }
     }
 
-    private func updateSessionOnQueue(zoneID: String) {
-        var sessionDuration: TimeInterval
-        let lastTimeStamp = NSDate(timeIntervalSince1970: TimeInterval(NSDate().timeIntervalSince1970))
-        UserDefaults.standard.set(lastTimeStamp, forKey: Common.LAST_SESSION_TIMESTAMP)
-        self.incrementImpressionCounter(zoneID: zoneID)
-        if let startTime = UserDefaults.standard.object(forKey: Common.START_SESSION_TIMESTAMP) as? Date {
-            sessionDuration = lastTimeStamp.timeIntervalSince(startTime)
-            self._sessionDuration = String(sessionDuration.milliseconds)
-            UserDefaults.standard.set(sessionDuration.stringFromTimeInterval(), forKey: Common.SESSION_DURATION)
+    private func updateSessionOnQueue(zoneID: String?) {
+        let now = Date()
+        self.startNewSessionIfInactive(now: now)
+        self._impressionCounter[Self.counterKey(zoneID: zoneID), default: 0] += 1
+        self.markActivity(now: now)
+    }
+
+    /// A session ends after `sessionTimeout` without an ad request or impression.
+    private func startNewSessionIfInactive(now: Date) {
+        guard let lastActivity = UserDefaults.standard.object(forKey: Common.LAST_SESSION_TIMESTAMP) as? Date,
+              now.timeIntervalSince(lastActivity) >= Self.sessionTimeout else { return }
+        self._impressionCounter = [:]
+        UserDefaults.standard.set(now, forKey: Common.START_SESSION_TIMESTAMP)
+    }
+
+    private func markActivity(now: Date) {
+        UserDefaults.standard.set(now, forKey: Common.LAST_SESSION_TIMESTAMP)
+        let startTime: Date
+        if let storedStartTime = UserDefaults.standard.object(forKey: Common.START_SESSION_TIMESTAMP) as? Date {
+            startTime = storedStartTime
+        } else {
+            startTime = now
+            UserDefaults.standard.set(now, forKey: Common.START_SESSION_TIMESTAMP)
         }
+        let sessionDuration = max(0, now.timeIntervalSince(startTime))
+        self._sessionDuration = String(Int(sessionDuration))
+        UserDefaults.standard.set(sessionDuration.stringFromTimeInterval(), forKey: Common.SESSION_DURATION)
     }
     
     @objc
-    public func incrementImpressionCounter(zoneID: String) {
+    public func incrementImpressionCounter(zoneID: String?) {
+        let zoneID = Self.counterKey(zoneID: zoneID)
         serialQueue.async {
             if self._impressionCounter.keys.contains(zoneID) {
                 if let num = self._impressionCounter[zoneID] {
@@ -68,25 +107,8 @@ public class HyBidSessionManager: NSObject {
     }
     
     @objc
-    public func sessionDuration(zoneID: String) {
-        serialQueue.sync {
-            if self._impressionCounter.isEmpty {
-                self.updateSessionOnQueue(zoneID: zoneID)
-            } else {
-                if let lastTimeStamp = UserDefaults.standard.object(forKey: Common.LAST_SESSION_TIMESTAMP) as? Date {
-                    let now = NSDate(timeIntervalSince1970: TimeInterval(NSDate().timeIntervalSince1970))
-                    let ttl = now.timeIntervalSince(lastTimeStamp as Date)
-                    
-                    if ttl.minutes >= 30 {
-                        self._impressionCounter = [:]
-                        self.setStartSession()
-                        self.updateSessionOnQueue(zoneID: zoneID)
-                    } else {
-                        self.updateSessionOnQueue(zoneID: zoneID)
-                    }
-                }
-            }
-        }
+    public func sessionDuration(zoneID: String?) {
+        updateSession(zoneID: zoneID)
     }
     
     @objc
@@ -135,14 +157,6 @@ extension Date {
 
 extension TimeInterval{
    
-    var minutes: Int {
-        return (Int(self) / 60 ) % 60
-    }
-    
-    var milliseconds: Int {
-        return Int(self * 1000)
-    }
-    
     func stringFromTimeInterval() -> String {
 
         let time = NSInteger(self)

@@ -7,6 +7,12 @@
 #import "HyBidEndCardManager.h"
 #import <UIKit/UIKit.h>
 
+#if __has_include(<HyBid/HyBid-Swift.h>)
+    #import <HyBid/HyBid-Swift.h>
+#else
+    #import "HyBid-Swift.h"
+#endif
+
 @interface HyBidEndCardManager ()
 
 @property (nonatomic, strong) NSMutableArray<HyBidEndCard *> *endCardsStorage;
@@ -122,17 +128,22 @@
     }
 
     NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) {
+        completion(NO);
+        return;
+    }
     NSURLRequest *request = [NSURLRequest requestWithURL:url
                                              cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                          timeoutInterval:5.0];
 
     void (^safeCompletion)(BOOL) = [completion copy];
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    // Same byte and pixel limits as HyBidEndCardView, so an image it would reject is not offered as an end card (VMI-1805).
+    [HyBidImageLoader downloadDataWith:request maximumByteCount:HyBidImageLoader.imageMaximumByteCount completion:^(NSData *data, NSURLResponse *response, NSError *error) {
         BOOL valid = NO;
 
         if (data && error == nil) {
             NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
-            if (httpResp.statusCode == 200 && [UIImage imageWithData:data] != nil) {
+            if (httpResp.statusCode == 200 && [HyBidImageLoader isSupportedImage:data]) {
                 valid = YES;
             }
         }
@@ -143,7 +154,6 @@
             }
         });
     }];
-    [task resume];
 }
 
 - (HyBidEndCard *)createEndCardWithType:(HyBidEndCardType)type fromCompanion:(HyBidVASTCompanion *)companion withContent:(NSString *)content {

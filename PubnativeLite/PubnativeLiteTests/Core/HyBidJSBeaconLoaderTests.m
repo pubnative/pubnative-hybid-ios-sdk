@@ -13,6 +13,7 @@ static BOOL hyBidWebKitWarmedUp = NO;
 /// HyBidAdTrackerRequestTest/HyBidNativeAdTests stub out to stay deterministic in CI.
 @interface HyBidJSBeaconLoaderTests : XCTestCase <WKNavigationDelegate>
 @property (nonatomic, strong) XCTestExpectation *warmUpExpectation;
+@property (nonatomic, assign) BOOL warmUpSucceeded;
 @end
 
 @implementation HyBidJSBeaconLoaderTests
@@ -22,17 +23,51 @@ static BOOL hyBidWebKitWarmedUp = NO;
     if (hyBidWebKitWarmedUp) { return; }
     // The first WKWebView on a freshly booted simulator (as on CI) takes 10s+ to spin up WebKit,
     // longer than the loader's own timeout. Pay that cost once so the tests measure the loader.
-    WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:[WKWebViewConfiguration new]];
-    webView.navigationDelegate = self;
-    self.warmUpExpectation = [self expectationWithDescription:@"WebKit warm-up"];
-    [webView loadHTMLString:@"<html></html>" baseURL:nil];
-    [self waitForExpectationsWithTimeout:60 handler:nil];
-    webView.navigationDelegate = nil;
+    // Best-effort: the first web content process can die on a cold simulator, so retry once and
+    // never fail a test because of the warm-up itself.
+    if (![self warmUpWebKit]) {
+        [self warmUpWebKit];
+    }
     hyBidWebKitWarmedUp = YES;
 }
 
+- (BOOL)warmUpWebKit {
+    WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:[WKWebViewConfiguration new]];
+    webView.navigationDelegate = self;
+    XCTestExpectation *expectation = [[XCTestExpectation alloc] initWithDescription:@"WebKit warm-up"];
+    self.warmUpExpectation = expectation;
+    self.warmUpSucceeded = NO;
+    [webView loadHTMLString:@"<html></html>" baseURL:nil];
+    [XCTWaiter waitForExpectations:@[expectation] timeout:30];
+    webView.navigationDelegate = nil;
+    self.warmUpExpectation = nil;
+    return self.warmUpSucceeded;
+}
+
+- (void)finishWarmUpWithSuccess:(BOOL)success {
+    XCTestExpectation *expectation = self.warmUpExpectation;
+    if (!expectation) { return; }
+    self.warmUpExpectation = nil;
+    self.warmUpSucceeded = success;
+    [expectation fulfill];
+}
+
+#pragma mark WKNavigationDelegate
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    [self.warmUpExpectation fulfill];
+    [self finishWarmUpWithSuccess:YES];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self finishWarmUpWithSuccess:NO];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self finishWarmUpWithSuccess:NO];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    [self finishWarmUpWithSuccess:NO];
 }
 
 - (void)testLoadBeacon_withScriptTag_completesWithNoError {

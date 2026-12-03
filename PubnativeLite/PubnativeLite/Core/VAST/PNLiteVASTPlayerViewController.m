@@ -12,6 +12,8 @@
 #import "UIApplication+PNLiteTopViewController.h"
 #import "HyBidViewabilityNativeVideoAdSession.h"
 #import "HyBidAd.h"
+#import "HyBidAd+Internal.h"
+#import "HyBidVideoAdCache.h"
 #import "HyBidAdExperienceManager.h"
 #import "HyBidURLDriller.h"
 #import "HyBidError.h"
@@ -33,9 +35,11 @@
 #import "HyBidCustomClickUtil.h"
 #import "HyBidVASTParserError.h"
 #import "HyBidStoreKitUtils.h"
+#import "PNLiteMRAIDModalViewController.h"
 #import "HyBidDeeplinkHandler.h"
 #import "HyBidOMIDAdSessionWrapper.h"
 #import "HyBidOMIDVerificationScriptResourceWrapper.h"
+#import "HyBidSKOverlayPresentationObserver.h"
 
 #define kContentInfoContainerTag 2343
 
@@ -55,13 +59,14 @@ NSString * const PNLiteVASTPlayerFullScreenImageName   = @"PNLiteFullScreen";
 NSString * const PNLiteVASTPlayerOpenImageName         = @"PNLiteExternalLink1";
 
 NSTimeInterval const PNLiteVASTPlayerDefaultLoadTimeout        = 20.0f;
+NSTimeInterval const PNLiteVASTPlayerParseTimeoutMargin        = 1.0f;
 NSTimeInterval const PNLiteVASTPlayerDefaultPlaybackInterval   = 0.25f;
+// How much of the end of the timeline may be missing from the loaded media before reaching the end counts as a failure.
+NSTimeInterval const PNLiteVASTPlayerLoadedMediaEndTolerance   = 1.0f;
 // Progress bar fill animation runs slightly longer than the playback tick interval so each
 // segment overlaps the next tick's update instead of leaving a visible gap between them.
 NSTimeInterval const PNLiteVASTPlayerProgressBarAnimationOverlap = 0.05f;
 CGFloat const PNLiteVASTPlayerViewProgressBottomConstant       = 0.0f;
-static NSString * const HyBidVASTErrorCodeMacro = @"[ERRORCODE]";
-static NSInteger const HyBidVASTInvalidSkipOffsetErrorCode = 101;
 CGFloat const PNLiteVASTPlayerViewProgressTrailingConstant      = 0.0f;
 CGFloat const PNLiteVASTPlayerViewProgressLeadingConstant       = 0.0f;
 CGFloat const PNLiteContentViewDefaultSize = 15.0f;
@@ -97,16 +102,24 @@ HyBidCloseButton *closeButton;
 #define kAudioMuteSize 30
 #define kIPadOS26ControlTopPadding 44.f
 #define kIPadOS26ControlSidePadding 16.f
+// How often a covered ad looks for the app screen over it to be gone (VMI-1946)
+static const NSTimeInterval kAppScreenWatchInterval = 0.25;
 
-@interface PNLiteVASTPlayerViewController ()<HyBidVASTEventProcessorDelegate, HyBidContentInfoViewDelegate, HyBidURLDrillerDelegate, HyBidInterruptionDelegate, HyBidEndCardViewDelegate, HyBidSkipOverlayDelegate, PNLiteOrientationManagerDelegate, HyBidCustomCTAViewDelegate, HyBidSKOverlayDelegate>
+@interface PNLiteVASTPlayerViewController ()<HyBidVASTEventProcessorDelegate, HyBidContentInfoViewDelegate, HyBidURLDrillerDelegate, HyBidInterruptionDelegate, HyBidEndCardViewDelegate, HyBidSkipOverlayDelegate, PNLiteOrientationManagerDelegate, HyBidCustomCTAViewDelegate, HyBidSKOverlayDelegate, HyBidSKOverlayPresentationObserver>
 
 @property (nonatomic, assign) BOOL shown;
+@property (nonatomic, assign) BOOL isSKOverlayPresentationInFlight;
+@property (nonatomic, assign) BOOL isCloseHeldForSKOverlayPresentation;
+// The closeButton global is shared by all players, so the in-flight updates go only to this player's own X
+@property (nonatomic, weak) HyBidCloseButton *ownCloseButton;
 @property (nonatomic, assign) BOOL wantsToPlay;
+@property (nonatomic, assign) BOOL hasStyledFullScreenCTA;
 @property (nonatomic, assign) BOOL muted;
 @property (nonatomic, assign) BOOL fullScreen;
 @property (nonatomic, assign) BOOL isAdSessionCreated;
 @property (nonatomic, assign) BOOL endCardShown;
 @property (nonatomic, assign) BOOL isMoviePlaybackFinished;
+@property (nonatomic, assign) BOOL hasPlaybackFailed;
 @property (nonatomic, assign) bool isCountdownTimerStarted;
 @property (nonatomic, assign) PNLiteVASTPlayerState currentState;
 @property (nonatomic, assign) PNLiteVASTPlaybackState playback;
@@ -184,11 +197,16 @@ HyBidCloseButton *closeButton;
 @property (nonatomic, assign) BOOL hideUserInterfaceElementsForBrandExperience;
 @property (nonatomic, assign) BOOL isAutoStoreKit;
 @property (nonatomic, assign) BOOL vastPlayerHasElementOnTop;
+@property (nonatomic, assign) BOOL resumesOnNextAppearance;
 @property (nonatomic, strong) HyBidAdAttributionCustomClickAdsWrapper* aakCustomClickAd;
 @property (nonatomic, strong) HyBidEndCard* currentEndCard;
 @property (nonatomic, assign) BOOL adHasBeenReplayed;
 @property (nonatomic, assign) BOOL interruptionHandlerActivated;
 @property (nonatomic, strong) UIView *watermarkView;
+@property (nonatomic, assign) BOOL isCoveredByAppScreen;
+@property (nonatomic, strong) NSTimer *appScreenWatchTimer;
+@property (nonatomic, assign) BOOL hasClosedOnScreen;
+@property (nonatomic, weak) UIViewController *coveringAppScreen;
 
 @end
 
@@ -372,7 +390,9 @@ typedef enum {
 
     NSString *vast = self.ad.isUsingOpenRTB ? self.ad.openRtbVast: self.ad.vast ;
     
-    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:self.vastArray vastString:vast completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+    // A cached ad keeps its documents, wrapper included, in vastCachedArray; vastArray is filled only on the string path.
+    NSArray *iconVastArray = self.vastCachedArray.count > 0 ? self.vastCachedArray : self.vastArray;
+    [[[HyBidVASTIconUtils alloc] init] getVASTIconFrom:iconVastArray vastString:vast completion:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
         HyBidVASTIcon *icon = [self getIconFromArray:icons];
         if (icon != nil) {
             [self setupContentInfoView:icon];
@@ -547,6 +567,15 @@ typedef enum {
 
 - (void)viewDidAppear:(BOOL)animated {
     if (self.isMoviePlaybackFinished) {return;}
+    if (self.adFormat != HyBidAdFormatBanner) {
+        if (self.resumesOnNextAppearance) {
+            [self resumeAd];
+        }
+        if (self.hasStyledFullScreenCTA) {return;}
+        self.hasStyledFullScreenCTA = YES;
+        [self settingCTAStyle];
+        return;
+    }
     if(self.wantsToPlay) {
         self.shown = YES;
         [self setState:PNLiteVASTPlayerState_PLAY];
@@ -555,9 +584,8 @@ typedef enum {
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
-    if (self.adFormat == HyBidAdFormatBanner) {
-        [self stop];
-    }
+    if (self.adFormat != HyBidAdFormatBanner) {return;}
+    [self stop];
     self.shown = NO;
 }
 
@@ -579,6 +607,19 @@ typedef enum {
         
         [self setState:PNLiteVASTPlayerState_LOAD];
     }
+}
+
+- (HyBidVideoAdCacheItem *)loadAdModel {
+    HyBidVideoAdCacheItem *videoAdCacheItem = self.ad.videoAdCacheItem;
+    if (!videoAdCacheItem && self.ad.zoneID.length > 0) {
+        videoAdCacheItem = [[HyBidVideoAdCache sharedInstance] retrieveVideoAdCacheItemFromCacheWithZoneID:self.ad.zoneID];
+    }
+    if (videoAdCacheItem) {
+        [self loadWithVideoAdCacheItem:videoAdCacheItem];
+    } else {
+        [self loadWithVastString:self.ad.isUsingOpenRTB ? self.ad.openRtbVast : self.ad.vast];
+    }
+    return videoAdCacheItem;
 }
 
 - (void)loadWithVideoAdCacheItem:(HyBidVideoAdCacheItem *)videoAdCacheItem {
@@ -609,6 +650,125 @@ typedef enum {
 - (void)pause {
     @synchronized (self) {
         [self setState:PNLiteVASTPlayerState_PAUSE];
+    }
+}
+
+#pragma mark App screens over the fullscreen ad (VMI-1946)
+
+// The SDK's own screens (App Store page, in-ad browser, feedback page) are interruptions of their own. Any other
+// screen the SDK presents on the fullscreen ad must be added here, or it pauses the ad as an app screen as well.
+// test_sdkScreens_areNotAppScreens fails if the in-ad browser loses the Objective-C name looked up here
++ (BOOL)isSDKScreen:(UIViewController *)viewController {
+    static Class internalBrowserClass;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        internalBrowserClass = NSClassFromString(@"HyBidInternalWebBrowserNavigationController");
+    });
+    return [viewController isKindOfClass:[SKStoreProductViewController class]]
+        || [viewController isKindOfClass:[PNLiteMRAIDModalViewController class]]
+        || (internalBrowserClass && [viewController isKindOfClass:internalBrowserClass]);
+}
+
+- (void (^)(void))hostViewController:(UIViewController *)hostViewController willPresentViewController:(UIViewController *)viewController completion:(void (^)(void))completion {
+    // The SKOverlay must be gone before the screen comes up, or it stays over the app's screen, so cover first when UIKit will take
+    // the present. It won't while the host is in a transition (that present is deferred) or has no window or already presents
+    BOOL presentsNow = hostViewController.viewIfLoaded.window && !hostViewController.presentedViewController
+        && !hostViewController.isBeingPresented && !hostViewController.isBeingDismissed;
+    if (presentsNow) {
+        [self coverByAppScreen:viewController onHostViewController:hostViewController];
+    }
+    __weak typeof(self) weakSelf = self;
+    __weak UIViewController *weakHost = hostViewController;
+    return ^{
+        // UIKit defers a present asked for while another transition runs (e.g. the ad's own present), so it is on the host only now
+        [weakSelf hostViewController:weakHost didAskToPresentViewController:viewController];
+        if (completion) { completion(); }
+    };
+}
+
+- (void)hostViewController:(UIViewController *)hostViewController didAskToPresentViewController:(UIViewController *)viewController {
+    if (!hostViewController) { return; }
+    if (hostViewController.presentedViewController == viewController) {
+        [self coverByAppScreen:viewController onHostViewController:hostViewController];
+    } else if (self.isCoveredByAppScreen && self.coveringAppScreen == viewController) {
+        // UIKit refused the present after all, or the screen is already gone: nothing is over the ad
+        [self endAppScreenCoverGivingFocusBack:YES];
+    }
+}
+
+- (void)coverByAppScreen:(UIViewController *)screen onHostViewController:(UIViewController *)hostViewController {
+    if ([PNLiteVASTPlayerViewController isSDKScreen:screen]) { return; }
+    // A fullscreen screen removes the host's view, so the host appears again when it goes away; other styles tell the host nothing
+    BOOL hostAppearsAgain = screen.modalPresentationStyle == UIModalPresentationFullScreen
+        || screen.modalPresentationStyle == UIModalPresentationCurrentContext;
+    [self coverByAppScreenOnHostViewController:hostViewController watchingForItToGo:!hostAppearsAgain];
+    if (self.isCoveredByAppScreen && !self.coveringAppScreen) {
+        self.coveringAppScreen = screen;
+    }
+}
+
+- (void)hostViewControllerDidAppear:(UIViewController *)hostViewController {
+    if (self.isCoveredByAppScreen) {
+        // A cover comes only after the first appearance: UIKit defers a screen asked for during the ad's own present until that is done
+        [self uncoverIfAppScreenGoneFromHostViewController:hostViewController];
+        return;
+    }
+    [self play];
+}
+
+- (void)hostViewControllerDidDisappear:(UIViewController *)hostViewController {
+    // A fullscreen screen over the host makes it disappear without being dismissed, while the ad is still the one shown
+    UIViewController *presented = hostViewController.presentedViewController;
+    if (hostViewController.isBeingDismissed) {
+        // The ad leaves with the screen over it, so nothing comes back to give the focus to. stop only pauses while
+        // an end card is on top, so the cover must end here, or its watch would bring the SKOverlay back over the app
+        if (self.isCoveredByAppScreen) {
+            [self endAppScreenCoverGivingFocusBack:NO];
+        }
+        // The host already reported this dismiss, so a close held for the SKOverlay, by the video or the end card,
+        // must not report a second one
+        self.isCloseHeldForSKOverlayPresentation = NO;
+        [self.endCardView dropCloseHeldForSKOverlayPresentation];
+        [self stop];
+        return;
+    }
+    if (presented && ![PNLiteVASTPlayerViewController isSDKScreen:presented]) {
+        // The host only disappears under a screen that removes its view, so it appears again when the screen goes away
+        [self coverByAppScreenOnHostViewController:hostViewController watchingForItToGo:NO];
+        return;
+    }
+    [self stop];
+}
+
+- (void)coverByAppScreenOnHostViewController:(UIViewController *)hostViewController watchingForItToGo:(BOOL)watchesForScreenGone {
+    // A present that finishes after the ad closed must not leave a cover in the shared handler
+    if (self.isCoveredByAppScreen || self.hasClosedOnScreen) { return; }
+    self.isCoveredByAppScreen = YES;
+    [HyBidInterruptionHandler.shared appScreenDidCoverAd];
+    if (!watchesForScreenGone) { return; }
+    // UIKit tells the host nothing when a sheet, an alert or an over-fullscreen screen dismisses itself, so look for it while the ad is covered
+    __weak typeof(self) weakSelf = self;
+    __weak UIViewController *weakHost = hostViewController;
+    self.appScreenWatchTimer = [NSTimer scheduledTimerWithTimeInterval:kAppScreenWatchInterval repeats:YES block:^(NSTimer *timer) {
+        [weakSelf uncoverIfAppScreenGoneFromHostViewController:weakHost];
+    }];
+}
+
+- (void)uncoverIfAppScreenGoneFromHostViewController:(UIViewController *)hostViewController {
+    if (!self.isCoveredByAppScreen || hostViewController.presentedViewController) { return; }
+    // Gives the focus back unless something else still interrupts the ad, and the ad resumes from adHasFocus
+    [self endAppScreenCoverGivingFocusBack:YES];
+}
+
+- (void)endAppScreenCoverGivingFocusBack:(BOOL)givesFocusBack {
+    [self.appScreenWatchTimer invalidate];
+    self.appScreenWatchTimer = nil;
+    self.isCoveredByAppScreen = NO;
+    self.coveringAppScreen = nil;
+    if (givesFocusBack) {
+        [HyBidInterruptionHandler.shared appScreenDidUncoverAd];
+    } else {
+        [HyBidInterruptionHandler.shared adDidCloseWhileCoveredByAppScreen];
     }
 }
 
@@ -691,11 +851,10 @@ typedef enum {
 - (void)startAdSession {
     if (!self.isAdSessionCreated) {
         NSMutableArray *scriptResources = [[NSMutableArray alloc] init];
-        NSArray<HyBidVASTAd *> *ads = [self.hyBidVastModel ads];
+        HyBidVASTAd *playedAd = [self.hyBidVastModel playedAd];
 
-        if ([ads count] > 0) {
-            HyBidVASTAd *firstAd = [ads firstObject];
-            NSArray<HyBidVASTVerification *> *adVerifications = [[firstAd inLine] adVerifications];
+        if (playedAd) {
+            NSArray<HyBidVASTVerification *> *adVerifications = [[playedAd inLine] adVerifications];
 
             if (adVerifications) {
                 for (HyBidVASTVerification *verification in adVerifications) {
@@ -743,11 +902,20 @@ typedef enum {
 
         self.isAdSessionCreated = YES;
 
-        // Set skippable flag to true for video ads by passing skipOffset
-        // Use -1 as default to indicate no skip offset (non-skippable)
-        CGFloat skipOffsetValue = self.skipOffset && self.skipOffset.offset ? [self.skipOffset.offset floatValue] : -1.0;
-        [[HyBidViewabilityNativeVideoAdSession sharedInstance] fireOMIDAdLoadEventWithSkipOffset:skipOffsetValue];
+        [[HyBidViewabilityNativeVideoAdSession sharedInstance] fireOMIDAdLoadEventWithSkipOffset:[self omidSkipOffset]];
     }
+}
+
+// Skip offset for the OM Loaded event, -1 means non-skippable.
+// OM gets the second the Skip/Close button appears (VAST skipoffset, remote config or SDK close timer),
+// and -1 when the player shows no button before the video ends.
+- (CGFloat)omidSkipOffset {
+    BOOL isFullscreen = self.adFormat == HyBidAdFormatInterstitial || self.adFormat == HyBidAdFormatRewarded;
+    // startAdSession runs from play, after ReadyToPlay, so the AVPlayerItem duration is known here; a NaN duration reports -1.
+    if (!isFullscreen || !self.skipOffset.offset || ![self isValidToShowCustomCountdown]) {
+        return -1.0;
+    }
+    return [self.skipOffset.offset floatValue];
 }
 
 
@@ -771,6 +939,8 @@ typedef enum {
     
     self.skipOverlay = [[HyBidSkipOverlay alloc] initWithSkipOffset:[self.skipOffset.offset integerValue] withCountdownStyle:HyBidCountdownSimple withContentInfoPositionTopLeft:[self isContentInfoInTopLeftPosition] withShouldShowSkipButton:(self.ad.hasEndCard || self.ad.hasCustomEndCard) && !self.closeOnFinish ad:self.ad];
     [self.skipOverlay addSkipOverlayViewIn:self.view delegate:self];
+    // The countdown turns into the X, so during an SKOverlay presentation it is not drawn and does nothing
+    self.skipOverlay.inert = self.isSKOverlayPresentationInFlight;
     [self hideUserInterfaceVideoElementsWith: self.ad hideByDefault:NO isOnClick:NO];
 }
 
@@ -830,7 +1000,7 @@ typedef enum {
             if (@available(iOS 11.0, *)) {
                 [constraints addObjectsFromArray: @[
                     [NSLayoutConstraint constraintWithItem:view attribute:NSLayoutAttributeTop relatedBy:NSLayoutRelationEqual toItem:self.view.safeAreaLayoutGuide attribute:NSLayoutAttributeTop multiplier:1.f constant:2.f + muteTopPadding],
-                    [NSLayoutConstraint constraintWithItem:view attribute:NSLayoutAttributeTrailing relatedBy:NSLayoutRelationEqual toItem:self.view.safeAreaLayoutGuide attribute:NSLayoutAttributeTrailing multiplier:1.f constant:2.f]
+                    [NSLayoutConstraint constraintWithItem:view attribute:NSLayoutAttributeTrailing relatedBy:NSLayoutRelationEqual toItem:self.view.safeAreaLayoutGuide attribute:NSLayoutAttributeTrailing multiplier:1.f constant:-2.f]
                 ]];
             } else {
                 [constraints addObjectsFromArray: @[
@@ -910,10 +1080,31 @@ typedef enum {
     }
 }
 
+- (void)embedInParentViewController:(UIViewController *)parentViewController containerView:(UIView *)containerView {
+    [parentViewController addChildViewController:self];
+    self.view.frame = containerView.bounds;
+    [containerView addSubview:self.view];
+    [self didMoveToParentViewController:parentViewController];
+}
+
 - (void)close {
     @synchronized (self) {
+        // Not every close ends a shown ad: the player also runs one while it gets ready (setIdleState)
+        if (self.shown || self.isCoveredByAppScreen) {
+            self.hasClosedOnScreen = YES;
+        }
+        if (self.isCoveredByAppScreen) {
+            // e.g. the app dismissed its screen and the ad together: the cover must not outlive the ad in the shared handler
+            [self endAppScreenCoverGivingFocusBack:NO];
+        }
         [self removeObservers];
         [self stopLoadTimeoutTimer];
+        // stop only pauses while an end card is on top, so finish the OM session here
+        [self stopAdSession];
+        // the end card holds this player as its root view controller until it leaves its superview
+        [self.endCardView invalidateStorekitDelayTimer];
+        [self.endCardView removeFromSuperview];
+        self.endCardView = nil;
         if(self.shown) {
             self.vastEventProcessor = [self createVASTEventProcessor];
             [self.vastEventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_close];
@@ -929,7 +1120,6 @@ typedef enum {
         self.vastUrl = nil;
         self.vastString = nil;
         self.hyBidVastModel = nil;
-        [self.vastParser.vastArray removeAllObjects];
         self.vastParser = nil;
         self.vastEventProcessor = nil;
         self.viewContainer = nil;
@@ -955,8 +1145,8 @@ typedef enum {
         self.aakCustomClickAd = nil;
         self.watermarkView = nil;
         [HyBidVASTTracker cleanTriggeredTrackersList];
+        [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
         HyBidSKAdNetworkViewController.shared.avoidAutoStoreKitPresentationAfterReplay = NO;
-        [HyBidSKAdNetworkViewController.shared resetStoreKitPresentationState];
     }
 }
 
@@ -997,6 +1187,10 @@ typedef enum {
                                              selector:@selector(moviePlayBackDidFinish:)
                                                  name:AVPlayerItemDidPlayToEndTimeNotification
                                                object:[self.player currentItem]];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(moviePlayBackDidFailToPlayToEnd:)
+                                                 name:AVPlayerItemFailedToPlayToEndTimeNotification
+                                               object:[self.player currentItem]];
     
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleAudioSessionInterruption:)
@@ -1004,6 +1198,7 @@ typedef enum {
                                                object:nil];
     
     self.isMoviePlaybackFinished = NO;
+    self.hasPlaybackFailed = NO;
     self.player.volume = 0;
     self.player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
     [self addingObserverForPlaybackProgress];
@@ -1035,6 +1230,10 @@ typedef enum {
     if (context != &_playerItem) {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
     } else if ([keyPath isEqualToString:PNLiteVASTPlayerStatusKeyPath]
+               && (self.currentState == PNLiteVASTPlayerState_PLAY || self.currentState == PNLiteVASTPlayerState_PAUSE)
+               && [change[NSKeyValueChangeNewKey] integerValue] == AVPlayerItemStatusFailed) {
+        [self handlePlaybackFailureWithError:self.playerItem.error];
+    } else if ([keyPath isEqualToString:PNLiteVASTPlayerStatusKeyPath]
                && self.currentState == PNLiteVASTPlayerState_LOAD) {
         
         AVPlayerItemStatus status = AVPlayerItemStatusUnknown;
@@ -1053,9 +1252,13 @@ typedef enum {
                 break;
             case AVPlayerItemStatusFailed:
                 if (self.playerItem.error) {
-                    [self invokeDidFailLoadingWithError:self.playerItem.error errorType:HyBidVASTAdLevelError];
+                    [self invokeDidFailLoadingWithError:self.playerItem.error
+                                              errorType:HyBidVASTInLineLevelError
+                                              errorCode:[self vastErrorCodeForMediaError:self.playerItem.error]];
                 } else {
-                    [self invokeDidFailLoadingWithError:[NSError errorWithDomain:@"Something went wrong with the AVPlayerItem." code:0 userInfo:nil] errorType:HyBidVASTAdLevelError];
+                    [self invokeDidFailLoadingWithError:[NSError errorWithDomain:@"Something went wrong with the AVPlayerItem." code:0 userInfo:nil]
+                                              errorType:HyBidVASTInLineLevelError
+                                              errorCode:HyBidVASTErrorCodeMediaFileDisplayProblem];
                 }
                 
                 [self setState:PNLiteVASTPlayerState_IDLE];
@@ -1185,84 +1388,89 @@ typedef enum {
     return CMTimeGetSeconds([currentItem currentTime]);
 }
 
-- (void)trackErrorWithType:(HyBidVASTLevelErrorType)errorType {
-    [self trackErrorWithType:errorType errorCode:nil];
+- (HyBidVASTErrorCode)vastErrorCodeForMediaError:(NSError *)error {
+    NSError *current = error;
+    while ([current isKindOfClass:[NSError class]]) {
+        if ([current.domain isEqualToString:NSURLErrorDomain]) {
+            return current.code == NSURLErrorTimedOut ? HyBidVASTErrorCodeMediaFileTimeout : HyBidVASTErrorCodeMediaFileNotFound;
+        }
+        if ([current.domain isEqualToString:@"CoreMediaErrorDomain"] || [current.domain isEqualToString:NSOSStatusErrorDomain]) {
+            if (current.code == -12938) { return HyBidVASTErrorCodeMediaFileNotFound; }
+            if (current.code == -12792) { return HyBidVASTErrorCodeMediaFileTimeout; }
+        }
+        current = current.userInfo[NSUnderlyingErrorKey];
+    }
+    return HyBidVASTErrorCodeMediaFileDisplayProblem;
 }
 
-- (void)trackErrorWithType:(HyBidVASTLevelErrorType)errorType errorCode:(NSNumber *)errorCode {
+- (void)trackErrorWithType:(HyBidVASTLevelErrorType)errorType errorCode:(HyBidVASTErrorCode)errorCode {
     [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Sending Error requests."];
     
-    NSArray *vastArray;
+    NSArray *vastArray = [self vastArrayForErrorTracking];
+    if (vastArray.count == 0) { return; }
+    
+    NSMutableArray<NSString *> *allVastErrorsToSend = [[NSMutableArray alloc] init];
+    for (NSData *vast in vastArray) {
+        HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+        if (ad) {
+            [allVastErrorsToSend addObjectsFromArray:[self errorURLsForAd:ad errorType:errorType]];
+        }
+    }
+    
+    if (!self.vastEventProcessor) {
+        self.events = [self setTrackingEvents: self.vastCachedArray];
+        self.vastEventProcessor = [self createVASTEventProcessor];
+    }
+    
+    [self.vastEventProcessor sendVASTErrorUrls:allVastErrorsToSend withType:HyBidVASTErrorURL errorCode:errorCode];
+}
+
+// The Ads passed over for the played Ad tell their servers why, once per response even when it's loaded again from the cache.
+- (void)trackSkippedAdErrorsOfVASTModel:(HyBidVASTModel *)vastModel {
+    if (vastModel.didSendSkippedAdErrors) { return; }
+    vastModel.didSendSkippedAdErrors = YES;
+    NSDictionary<NSNumber *, HyBidVASTErrorTagURLs> *failedWrapperErrorURLs = [vastModel failedWrapperErrorURLsByErrorCode];
+    for (NSNumber *errorCode in [failedWrapperErrorURLs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        [self.vastEventProcessor sendVASTErrorUrls:failedWrapperErrorURLs[errorCode] withType:HyBidVASTErrorURL errorCode:errorCode.integerValue];
+    }
+    NSDictionary<NSNumber *, HyBidVASTErrorTagURLs> *skippedAdErrorURLs = [vastModel skippedAdErrorURLsByErrorCode];
+    for (NSNumber *errorCode in [skippedAdErrorURLs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        [self.vastEventProcessor sendVASTErrorUrls:skippedAdErrorURLs[errorCode] withType:HyBidVASTErrorURL errorCode:errorCode.integerValue];
+    }
+}
+
+- (NSArray *)vastArrayForErrorTracking {
     if (self.videoAdCacheItem.vastModel) {
         NSOrderedSet *vastSet = [[NSOrderedSet alloc] initWithArray:self.videoAdCacheItem.vastModel.vastArray];
         self.vastCachedArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
-        vastArray = self.vastCachedArray;
-    } else if (self.vastUrl || self.vastString) {
-        vastArray = self.vastArray;
+        return self.vastCachedArray;
     }
+    if (self.vastUrl || self.vastString) {
+        return self.vastArray;
+    }
+    return nil;
+}
 
-    if (vastArray != nil && vastArray.count != 0) {
-        NSMutableArray<NSString *> *allVastErrorsToSend = [[NSMutableArray alloc] init];
-        
-        for (NSData *vast in vastArray) {
-            NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-            HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-            NSArray *result = [[parser rootElement] query:@"Ad"];
-            
-            for (int i = 0; i < [result count]; i++) {
-                HyBidVASTAd *ad = result[i] ? [[HyBidVASTAd alloc] initWithXMLElement:result[i]] : nil;
-                
-                switch (errorType) {
-                        
-                    case HyBidVASTInLineLevelError: {
-                        if (ad && ad.inLine && ad.inLine.errors > 0) {
-                            for (HyBidVASTError *error in ad.inLine.errors) {
-                                if (error.content) {
-                                    [allVastErrorsToSend addObject: error.content];
-                                }
-                            }
-                        }
-                        
-                        if (ad.wrapper && ad.wrapper.errors && ad.wrapper.errors.count > 0) {
-                            for (HyBidVASTError *error in ad.wrapper.errors) {
-                                if (error.content) {
-                                    [allVastErrorsToSend addObject: error.content];
-                                }
-                            }
-                        }
-                    }
-                        break;
-                    case HyBidVASTWrapperLevelError:
-                        if (ad.wrapper && ad.wrapper.errors && ad.wrapper.errors.count > 0) {
-                            for (HyBidVASTError *error in ad.wrapper.errors) {
-                                if (error.content) {
-                                    [allVastErrorsToSend addObject: error.content];
-                                }
-                            }
-                        }
-                        break;
-                    case HyBidVASTAdLevelError:
-                        if (self.hyBidVastModel.errors.count > 0) {
-                            [allVastErrorsToSend addObjectsFromArray: self.hyBidVastModel.errors];
-                        }
-                        break;
-                }
-            }
-        }
-        
-        if (!self.vastEventProcessor) {
-            self.events = [self setTrackingEvents: self.vastCachedArray];
-            self.vastEventProcessor = [self createVASTEventProcessor];
-        }
-        
-        if (errorCode != nil) {
-            for (NSUInteger i = 0; i < allVastErrorsToSend.count; i++) {
-                allVastErrorsToSend[i] = [allVastErrorsToSend[i] stringByReplacingOccurrencesOfString:HyBidVASTErrorCodeMacro withString:errorCode.stringValue];
-            }
-        }
-        
-        [self.vastEventProcessor sendVASTUrls:allVastErrorsToSend withType:HyBidVASTErrorURL];
+- (NSArray<NSString *> *)errorURLsForAd:(HyBidVASTAd *)ad errorType:(HyBidVASTLevelErrorType)errorType {
+    switch (errorType) {
+        case HyBidVASTInLineLevelError:
+            return [[self contentOfVASTErrors:ad.inLine.errors] arrayByAddingObjectsFromArray:[self contentOfVASTErrors:ad.wrapper.errors]];
+        case HyBidVASTWrapperLevelError:
+            return [self contentOfVASTErrors:ad.wrapper.errors];
+        case HyBidVASTAdLevelError:
+            return self.hyBidVastModel.errors ?: @[];
     }
+    return @[];
+}
+
+- (NSArray<NSString *> *)contentOfVASTErrors:(NSArray<HyBidVASTError *> *)errors {
+    NSMutableArray<NSString *> *urls = [[NSMutableArray alloc] init];
+    for (HyBidVASTError *error in errors) {
+        if (error.content) {
+            [urls addObject:error.content];
+        }
+    }
+    return urls;
 }
 
 - (HyBidVASTEventProcessor *)createVASTEventProcessor {
@@ -1352,6 +1560,7 @@ typedef enum {
 }
 
 - (void)trackClickWithAAKCustomClickAd:(HyBidAdAttributionCustomClickAdsWrapper *)aakCustomClickAd {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     NSDictionary *trackersDictionary = [self gettingTrackingAndThroughClickURL];
     if (!trackersDictionary) {
         return;
@@ -1367,9 +1576,11 @@ typedef enum {
 }
 
 - (void)triggerClickFlowWith:(NSDictionary *)trackersDictionary {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     HyBidDeeplinkHandler *deeplinkHandler = [[HyBidDeeplinkHandler alloc] initWithLink:self.ad.link];
     NSMutableArray<NSString *> *trackingClickURLs = [trackersDictionary objectForKey: @"trackingClickURLs"];
     NSString *throughClickURL = [trackersDictionary objectForKey: @"throughClickURL"];
+    HyBidClickThrough *clickThrough = [trackersDictionary objectForKey: @"clickThrough"];
     
     if ([trackingClickURLs count] > 0) {
         [self.vastEventProcessor sendVASTUrls:trackingClickURLs withType:HyBidVASTClickTrackingURL];
@@ -1380,7 +1591,7 @@ typedef enum {
     
     NSString *customUrl = [HyBidCustomClickUtil extractPNClickUrl:throughClickURL];
     if (customUrl != nil) {
-        [self openUrlInBrowser:customUrl navigationType:HyBidWebBrowserNavigationExternalValue clickThroughType:HyBidClickThroughTypeNone];
+        [self openUrlInBrowser:customUrl navigationType:HyBidWebBrowserNavigationExternalValue clickThrough:nil];
     } else if (self.skAdModel) {
         NSMutableDictionary* productParams = [[self.skAdModel getStoreKitParameters] mutableCopy];
         
@@ -1391,7 +1602,7 @@ typedef enum {
                 [[HyBidURLDriller alloc] startDrillWithURLString:deeplinkHandler.fallbackURL.absoluteString delegate:self];
             }
             if (throughClickURL != nil) {
-                [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeVideo delegate:self];
+                [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:clickThrough delegate:self];
             }
             self.isAutoStoreKit = NO;
             NSDictionary *cleanedParams = [HyBidStoreKitUtils cleanUpProductParams:productParams];
@@ -1404,15 +1615,15 @@ typedef enum {
                                           isAutoStoreKitView:self.isAutoStoreKit
                                                           ad:self.ad];
         } else if (deeplinkHandler.isCapable) {
-            [deeplinkHandler openWithNavigationType:self.ad.navigationMode clickthroughURL:throughClickURL clickThroughType:HyBidClickThroughTypeVideo];
+            [deeplinkHandler openWithNavigationType:self.ad.navigationMode clickthroughURL:throughClickURL clickThrough:clickThrough];
         } else {
             if (throughClickURL != nil) {
-                [self openUrlInBrowser:throughClickURL navigationType:self.ad.navigationMode clickThroughType:HyBidClickThroughTypeVideo];
+                [self openUrlInBrowser:throughClickURL navigationType:self.ad.navigationMode clickThrough:clickThrough];
             }
         }
     } else {
         if (throughClickURL != nil) {
-            [self openUrlInBrowser:throughClickURL navigationType:self.ad.navigationMode clickThroughType:HyBidClickThroughTypeVideo];
+            [self openUrlInBrowser:throughClickURL navigationType:self.ad.navigationMode clickThrough:clickThrough];
         }
     }
 }
@@ -1425,6 +1636,7 @@ typedef enum {
     
     NSMutableArray<NSString *> *trackingClickURLs = [trackersDictionary objectForKey: @"trackingClickURLs"];
     NSString *throughClickURL = [trackersDictionary objectForKey: @"throughClickURL"];
+    HyBidClickThrough *clickThrough = [trackersDictionary objectForKey: @"clickThrough"];
     if ([HyBidAutomaticClickTrackingUtil sendClickTrackingURLs:trackingClickURLs
                                                   withProcessor:self.vastEventProcessor
                                                     alreadySent:self.hasTrackedVideoClick]) {
@@ -1442,7 +1654,7 @@ typedef enum {
         NSMutableDictionary* productParams = [[self.skAdModel getStoreKitParameters] mutableCopy];
         [HyBidStoreKitUtils insertFidelitiesIntoDictionaryIfNeeded:productParams];
         if (throughClickURL && [productParams count] > 0) {
-            [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeVideo delegate:self];
+            [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:clickThrough delegate:self];
         }
     }
 }
@@ -1459,6 +1671,7 @@ typedef enum {
         
         NSMutableArray<NSString *> *trackingClickURLs = [trackersDictionary objectForKey: @"trackingClickURLs"];
         NSString *throughClickURL = [trackersDictionary objectForKey: @"throughClickURL"];
+        HyBidClickThrough *clickThrough = [trackersDictionary objectForKey: @"clickThrough"];
         if ([HyBidAutomaticClickTrackingUtil sendClickTrackingURLs:trackingClickURLs
                                                     withProcessor:self.vastEventProcessor
                                                       alreadySent:self.hasTrackedVideoClick]) {
@@ -1476,7 +1689,7 @@ typedef enum {
             NSMutableDictionary* productParams = [[self.skAdModel getStoreKitParameters] mutableCopy];
             [HyBidStoreKitUtils insertFidelitiesIntoDictionaryIfNeeded:productParams];
             if (throughClickURL && [productParams count] > 0) {
-                [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeVideo delegate:self];
+                [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:clickThrough delegate:self];
             }
         }
     }
@@ -1486,6 +1699,7 @@ typedef enum {
     NSArray* vastArray = [[NSArray alloc] init];
     NSMutableArray<NSString *> *trackingClickURLs = [[NSMutableArray alloc] init];
     NSString *throughClickURL;
+    NSString *declaredThroughClickURL;
     NSMutableArray<HyBidVASTVideoClicks *> *videoClicks = [NSMutableArray new];
     if (self.vastCachedArray != nil && self.vastCachedArray != 0){
         vastArray = self.vastCachedArray;
@@ -1494,58 +1708,52 @@ typedef enum {
     }
     if(vastArray.count != 0){
         for (NSData *vast in vastArray){
-            NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-            HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-            NSArray *result = [[parser rootElement] query:@"Ad"];
-            for (int i = 0; i < [result count]; i++) {
-                HyBidVASTAd * ad;
-                if (result[i]) {
-                    ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i]];
-                }
-                if ([ad wrapper] != nil) {
-                    NSArray<HyBidVASTCreative *> *creatives = [[ad wrapper] creatives];
-                    for (HyBidVASTCreative *creative in creatives) {
-                        if ([creative linear] != nil && [[creative linear] videoClicks] != nil) {
-                            HyBidVASTLinear* linear = [creative linear];
-                            HyBidVASTVideoClicks* videoClicksObject = [linear videoClicks];
-                            [videoClicks addObject:videoClicksObject];
-                            
-                            for (HyBidVASTClickTracking *tracking in [videoClicksObject clickTrackings]) {
-                                if([tracking content] != nil) {
-                                    [trackingClickURLs addObject:[tracking content]];
-                                }
+            HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+            if ([ad wrapper] != nil) {
+                NSArray<HyBidVASTCreative *> *creatives = [[ad wrapper] creatives];
+                for (HyBidVASTCreative *creative in creatives) {
+                    if ([creative linear] != nil && [[creative linear] videoClicks] != nil) {
+                        HyBidVASTLinear* linear = [creative linear];
+                        HyBidVASTVideoClicks* videoClicksObject = [linear videoClicks];
+                        [videoClicks addObject:videoClicksObject];
+                        
+                        for (HyBidVASTClickTracking *tracking in [videoClicksObject clickTrackings]) {
+                            if([tracking content] != nil) {
+                                [trackingClickURLs addObject:[tracking content]];
                             }
-                            if([[videoClicksObject clickThrough] content] != nil) {
-                                NSString *rawURL = [[videoClicksObject clickThrough] content];
-                                if (rawURL.length > 0) {
-                                    NSString *decoded = [rawURL stringByRemovingPercentEncoding];
-                                    throughClickURL = decoded != nil ? decoded : rawURL;
-                                }
+                        }
+                        if([[videoClicksObject clickThrough] content] != nil) {
+                            NSString *rawURL = [[videoClicksObject clickThrough] content];
+                            if (rawURL.length > 0) {
+                                NSString *decoded = [rawURL stringByRemovingPercentEncoding];
+                                throughClickURL = decoded != nil ? decoded : rawURL;
+                                declaredThroughClickURL = rawURL;
                             }
                         }
                     }
                 }
-                if ([ad inLine]!=nil) {
-                    NSArray<HyBidVASTCreative *> *creatives = [[ad inLine] creatives];
-                    for (HyBidVASTCreative *creative in creatives) {
-                        if ([creative linear] != nil && [[creative linear] videoClicks] != nil) {
-                            HyBidVASTLinear* linear = [creative linear];
-                            HyBidVASTVideoClicks* videoClicksObject = [linear videoClicks];
-                            
-                            for (HyBidVASTClickTracking *tracking in [videoClicksObject clickTrackings]) {
-                                if([tracking content] != nil) {
-                                    [trackingClickURLs addObject:[tracking content]];
-                                }
+            }
+            if ([ad inLine]!=nil) {
+                NSArray<HyBidVASTCreative *> *creatives = [[ad inLine] creatives];
+                for (HyBidVASTCreative *creative in creatives) {
+                    if ([creative linear] != nil && [[creative linear] videoClicks] != nil) {
+                        HyBidVASTLinear* linear = [creative linear];
+                        HyBidVASTVideoClicks* videoClicksObject = [linear videoClicks];
+                        
+                        for (HyBidVASTClickTracking *tracking in [videoClicksObject clickTrackings]) {
+                            if([tracking content] != nil) {
+                                [trackingClickURLs addObject:[tracking content]];
                             }
-                            if([[videoClicksObject clickThrough] content] != nil) {
-                                NSString *rawURL = [[videoClicksObject clickThrough] content];
-                                if (rawURL.length > 0) {
-                                    NSString *decoded = [rawURL stringByRemovingPercentEncoding];
-                                    throughClickURL = decoded != nil ? decoded : rawURL;
-                                }
-                            }
-                            [videoClicks addObject:[[creative linear] videoClicks]];
                         }
+                        if([[videoClicksObject clickThrough] content] != nil) {
+                            NSString *rawURL = [[videoClicksObject clickThrough] content];
+                            if (rawURL.length > 0) {
+                                NSString *decoded = [rawURL stringByRemovingPercentEncoding];
+                                throughClickURL = decoded != nil ? decoded : rawURL;
+                                declaredThroughClickURL = rawURL;
+                            }
+                        }
+                        [videoClicks addObject:[[creative linear] videoClicks]];
                     }
                 }
             }
@@ -1568,6 +1776,7 @@ typedef enum {
         for (HyBidVASTVideoClicks *videoClick in videoClicks) {
             if (throughClickURL == nil) {
                 throughClickURL = [[videoClick clickThrough] content];
+                declaredThroughClickURL = throughClickURL;
             }
         }
 
@@ -1583,17 +1792,18 @@ typedef enum {
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     if (trackingClickURLs) { values[@"trackingClickURLs"] = trackingClickURLs; }
     if (throughClickURL) { values[@"throughClickURL"] = throughClickURL; }
+    if (declaredThroughClickURL) { values[@"clickThrough"] = [HyBidClickThrough clickThroughWithDeclaredURL:declaredThroughClickURL type:HyBidClickThroughTypeVideo]; }
     
     return values;
 }
 
-- (void)openUrlInBrowser:(NSString*) url navigationType:(NSString *)navigationType clickThroughType:(HyBidClickThroughType)clickThroughType {
+- (void)openUrlInBrowser:(NSString*) url navigationType:(NSString *)navigationType clickThrough:(HyBidClickThrough *)clickThrough {
     
     HyBidWebBrowserNavigation navigation = [HyBidInternalWebBrowser.shared webBrowserNavigationBehaviourFromString: navigationType];
     
     if (navigation == HyBidWebBrowserNavigationInternal) {
         [HyBidInternalWebBrowser.shared navigateToURL:url];
-        [HyBidAutomaticClickTrackingUtil reportClickThroughURL:url type:clickThroughType opened:YES];
+        [clickThrough reportOpened:YES];
     } else {
         NSURL *clickUrl = [NSURL URLWithString:url];
         BOOL canOpenURL = [[UIApplication sharedApplication] canOpenURL:clickUrl];
@@ -1602,7 +1812,7 @@ typedef enum {
             clickUrl = [NSURL URLWithString:url];
         }
         [[UIApplication sharedApplication] openURL:clickUrl options:@{} completionHandler:^(BOOL success) {
-            [HyBidAutomaticClickTrackingUtil reportClickThroughURL:url type:clickThroughType opened:success];
+            [clickThrough reportOpened:success];
             [self togglePlaybackStateOnSuccess: success];
         }];
     }
@@ -1664,12 +1874,18 @@ typedef enum {
     }
 }
 
-- (void)invokeDidFailLoadingWithError:(NSError*)error errorType:(HyBidVASTLevelErrorType)errorType {
+// The played Ad gave the player no MediaFile, see -[HyBidVASTAd errorCodeWhenUnplayable]. A response without any Ad is
+// invalid VAST too (101).
+- (HyBidVASTErrorCode)errorCodeForAdWithoutMediaFile:(HyBidVASTAd *)ad {
+    return ad ? [ad errorCodeWhenUnplayable] : HyBidVASTErrorCodeSchemaValidation;
+}
+
+- (void)invokeDidFailLoadingWithError:(NSError*)error errorType:(HyBidVASTLevelErrorType)errorType errorCode:(HyBidVASTErrorCode)errorCode {
     [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:error.localizedDescription];
     if([self.delegate respondsToSelector:@selector(vastPlayer:didFailLoadingWithError:)]) {
         [self.delegate vastPlayer:self didFailLoadingWithError:error];
     }
-    [self trackErrorWithType:errorType];
+    [self trackErrorWithType:errorType errorCode:errorCode];
     [self close];
 }
 
@@ -1705,6 +1921,13 @@ typedef enum {
 }
 
 - (void)invokeDidClose {
+    // StoreKit cannot cancel the overlay it is presenting, so the ad closes once StoreKit answered
+    if (self.isSKOverlayPresentationInFlight) {
+        self.isCloseHeldForSKOverlayPresentation = YES;
+        // A page still loading would open over the app while the close waits
+        [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
+        return;
+    }
     if ([self.delegate respondsToSelector:@selector(vastPlayerDidClose:)]) {
         [self.delegate vastPlayerDidClose:self];
     }
@@ -1717,6 +1940,7 @@ typedef enum {
 }
 
 - (void)invokeDidClickCustomCTAOnEndCard:(BOOL)onEndCard {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     if ([self.delegate respondsToSelector:@selector(vastPlayerDidClickCustomCTAOnEndCard:)]) {
         [self.delegate vastPlayerDidClickCustomCTAOnEndCard:onEndCard];
     }
@@ -1741,10 +1965,18 @@ typedef enum {
 - (void)removeObservers {
     if(self.player != nil) {
         [self.playerItem removeObserver:self forKeyPath:PNLiteVASTPlayerStatusKeyPath];
-        [self.player removeTimeObserver:self.playbackObserverToken];
+        [self removePeriodicTimeObserver];
     }
     
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self deactivateInterruptionContext];
+}
+
+- (void)deactivateInterruptionContext {
+    // the handler drops the last vastPlayer entry whoever pushed it, so only undo our own activation:
+    // a replaced player closes again from dealloc while the replacement may already be playing
+    if (!self.interruptionHandlerActivated) { return; }
+    self.interruptionHandlerActivated = NO;
     [[HyBidInterruptionHandler shared] deactivateContext:HyBidAdContextVastPlayer];
 }
 
@@ -1772,6 +2004,12 @@ typedef enum {
     // when endcard is presented the play already will seek to end to complete the video. Then this callback will be called. so intercept here
     [self hideUserInterfaceVideoElementsWith:self.ad hideByDefault:YES isOnClick:NO];
     if (self.endCardShown || self.isMoviePlaybackFinished) {return;}
+    // AVPlayer runs the timeline to the end of a progressive file whose download broke off without
+    // reporting a failure or a stall, so a video that never loaded up to its end didn't complete.
+    if (![self hasLoadedMediaUpToEnd]) {
+        [self handlePlaybackFailureWithError:[NSError errorWithDomain:@"Video reached its end without loading the media up to the end." code:0 userInfo:nil]];
+        return;
+    }
     [self.vastEventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_complete];
     [self.player pause];
     [self updateVideoFrameToLastInterruption];
@@ -1780,19 +2018,75 @@ typedef enum {
     self.isMoviePlaybackFinished = YES;
 }
 
+- (BOOL)hasLoadedMediaUpToEnd {
+    AVAsset *asset = self.playerItem.asset;
+    if ([asset isKindOfClass:[AVURLAsset class]] && ((AVURLAsset *)asset).URL.isFileURL) { return YES; }
+    return [self loadedTimeRanges:self.playerItem.loadedTimeRanges reachEndOfDuration:self.playerItem.duration];
+}
+
+- (BOOL)loadedTimeRanges:(NSArray<NSValue *> *)loadedTimeRanges reachEndOfDuration:(CMTime)duration {
+    Float64 durationSeconds = CMTimeGetSeconds(duration);
+    if (!CMTIME_IS_NUMERIC(duration) || isnan(durationSeconds) || durationSeconds <= 0.0) { return YES; }
+    Float64 loadedEnd = 0.0;
+    for (NSValue *value in loadedTimeRanges) {
+        Float64 rangeEnd = CMTimeGetSeconds(CMTimeRangeGetEnd(value.CMTimeRangeValue));
+        if (!isnan(rangeEnd)) { loadedEnd = MAX(loadedEnd, rangeEnd); }
+    }
+    return loadedEnd >= durationSeconds - PNLiteVASTPlayerLoadedMediaEndTolerance;
+}
+
+- (void)moviePlayBackDidFailToPlayToEnd:(NSNotification *)notification {
+    [self handlePlaybackFailureWithError:notification.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey]];
+}
+
+- (void)handlePlaybackFailureWithError:(NSError *)error {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handlePlaybackFailureWithError:error]; });
+        return;
+    }
+    if (self.hasPlaybackFailed || self.endCardShown || self.isMoviePlaybackFinished) { return; }
+    if (self.currentState != PNLiteVASTPlayerState_PLAY && self.currentState != PNLiteVASTPlayerState_PAUSE) { return; }
+    self.hasPlaybackFailed = YES;
+    self.isMoviePlaybackFinished = YES;
+    [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:error.localizedDescription ?: @"Video playback failed."];
+    [self.player pause];
+    [self removePeriodicTimeObserver];
+    [self trackErrorWithType:HyBidVASTInLineLevelError errorCode:HyBidVASTErrorCodeMediaFileDisplayProblem];
+    [self hideUserInterfaceVideoElementsWith:self.ad hideByDefault:YES isOnClick:NO];
+
+    if ((self.ad.hasEndCard || self.ad.hasCustomEndCard) && !self.closeOnFinish) {
+        [self showEndCard];
+    } else if (self.closeOnFinish) {
+        [self invokeDidClose];
+    } else if (self.adFormat != HyBidAdFormatBanner) {
+        [self addCloseButton];
+    }
+}
+
 - (void)handleAudioSessionInterruption:(NSNotification *)notification {
     NSDictionary *info = notification.userInfo;
     NSNumber *type = info[AVAudioSessionInterruptionTypeKey];
     
     if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
+        self.resumesOnNextAppearance = NO;
         if(self.currentState == PNLiteVASTPlayerState_PLAY) {
             [self setState:PNLiteVASTPlayerState_PAUSE];
         }
-    } else if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
-        if(self.currentState == PNLiteVASTPlayerState_PAUSE) {
-            [self setState:PNLiteVASTPlayerState_PLAY];
+    } else if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded
+               && self.currentState == PNLiteVASTPlayerState_PAUSE) {
+        [self resumeAfterAudioInterruption];
+    }
+}
+
+- (void)resumeAfterAudioInterruption {
+    if (self.adFormat != HyBidAdFormatBanner) {
+        if ([HyBidInterruptionHandler.shared hasAdScreenOnTop]) { return; }
+        if (!self.viewIfLoaded.window) {
+            self.resumesOnNextAppearance = YES;
+            return;
         }
     }
+    [self setState:PNLiteVASTPlayerState_PLAY];
 }
 
 - (void)activateAudioSession:(BOOL)activate {
@@ -1845,12 +2139,19 @@ typedef enum {
         return;
     }
     closeButton = [[HyBidCloseButton alloc] initWithRootView:self.view action:@selector(invokeDidClose) target:self ad:self.ad];
+    self.ownCloseButton = closeButton;
+    closeButton.inert = self.isSKOverlayPresentationInFlight;
     [self pn_updateOverlayPositionsForCurrentLayout];
 }
 
 #pragma mark - State Machine
 
 - (BOOL)canGoToState:(PNLiteVASTPlayerState)state {
+    // A failed item can't play again, so keep interruptions and resume from restarting it.
+    if (self.hasPlaybackFailed && (state == PNLiteVASTPlayerState_PLAY || state == PNLiteVASTPlayerState_PAUSE)) { return NO; }
+    // A covered ad stays shown, so nothing else stops a play under the app's screen (e.g. an audio interruption that ends).
+    // The cover is dropped before the ad gets the focus back, so the real resume still goes through (VMI-1946)
+    if (state == PNLiteVASTPlayerState_PLAY && self.isCoveredByAppScreen) { return NO; }
     BOOL result = NO;
     
     switch (state) {
@@ -1863,7 +2164,11 @@ typedef enum {
                 self.wantsToPlay = YES;
                 [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"You're trying to play when the view is not add to the screen, it will be played as soon as the view is add to the screen."];
             }
-            result = (self.currentState & (PNLiteVASTPlayerState_READY|PNLiteVASTPlayerState_PAUSE)) && self.shown;
+            BOOL hostDismissed = [self isHostDismissedOrBeingDismissed];
+            if (hostDismissed) {
+                [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Not playing because the full-screen host is dismissed or being dismissed."];
+            }
+            result = (self.currentState & (PNLiteVASTPlayerState_READY|PNLiteVASTPlayerState_PAUSE)) && self.shown && !hostDismissed;
         }
             break;
         case PNLiteVASTPlayerState_PAUSE:   result = (self.currentState & PNLiteVASTPlayerState_PLAY) && self.shown; break;
@@ -1910,7 +2215,7 @@ typedef enum {
         self.skipOffset = resolution.skipOffset;
     }
     if ((self.adFormat == HyBidAdFormatInterstitial || self.adFormat == HyBidAdFormatRewarded) && resolution.hasInvalidVASTSkipOffset) {
-        [self trackErrorWithType:HyBidVASTInLineLevelError errorCode:@(HyBidVASTInvalidSkipOffsetErrorCode)];
+        [self trackErrorWithType:HyBidVASTInLineLevelError errorCode:HyBidVASTErrorCodeSchemaValidation];
     }
 }
 
@@ -1920,23 +2225,18 @@ typedef enum {
     BOOL hasReachedInline = NO;
 
     for (NSData *vast in vastArray) {
-        NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-        HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-        NSArray *result = [[parser rootElement] query:@"Ad"];
-        for (int i = 0; i < [result count] && !hasReachedInline; i++) {
-            HyBidVASTAd *ad = result[i] ? [[HyBidVASTAd alloc] initWithXMLElement:result[i]] : nil;
-            NSArray<HyBidVASTCreative *> *creatives = [ad wrapper] != nil ? [[ad wrapper] creatives] : [[ad inLine] creatives];
-            if (creatives == nil) {
-                continue;
-            }
-            HyBidVASTLinear *linear = [self firstLinearInCreatives:creatives];
-            if ([linear skipOffset] != nil) {
-                [skipOffsetChain addObject:[linear skipOffset]];
-            }
-            if ([ad wrapper] == nil) {
-                inlineDuration = [linear duration];
-                hasReachedInline = YES;
-            }
+        HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+        NSArray<HyBidVASTCreative *> *creatives = [ad wrapper] != nil ? [[ad wrapper] creatives] : [[ad inLine] creatives];
+        if (creatives == nil) {
+            continue;
+        }
+        HyBidVASTLinear *linear = [HyBidVASTAd firstLinearInCreatives:creatives];
+        if ([linear skipOffset] != nil) {
+            [skipOffsetChain addObject:[linear skipOffset]];
+        }
+        if ([ad wrapper] == nil) {
+            inlineDuration = [linear duration];
+            hasReachedInline = YES;
         }
         if (hasReachedInline) {
             break;
@@ -1958,16 +2258,6 @@ typedef enum {
                                             remoteConfigOffset:remoteConfigOffset
                                         remoteConfigPercentage:remoteConfigPercentage
                                               sdkDefaultOffset:[self defaultVideoSkipOffset]];
-}
-
-// The player plays the first Linear creative (see the media file selection in setLoadState).
-- (HyBidVASTLinear *)firstLinearInCreatives:(NSArray<HyBidVASTCreative *> *)creatives {
-    for (HyBidVASTCreative *creative in creatives) {
-        if ([creative linear] != nil) {
-            return [creative linear];
-        }
-    }
-    return nil;
 }
 
 - (NSNumber *)defaultVideoSkipOffset {
@@ -1992,109 +2282,108 @@ typedef enum {
     [self.loadingSpin startAnimating];
     
     if (self.videoAdCacheItem.vastModel) {
+        [self startLoadTimeoutTimer];
         self.hyBidVastModel = self.videoAdCacheItem.vastModel;
         [self fetchEndCards];
-        
-        HyBidVASTAd *firstCachedAd = [[self.hyBidVastModel ads] firstObject];
-        HyBidVASTCreative *cachedCreative;
-
-        for (HyBidVASTCreative *creative in [[firstCachedAd inLine] creatives]) {
-            if ([creative linear] != nil) {
-                cachedCreative = creative;
-                break;
-            }
-        }
 
         if ([[self.hyBidVastModel ads] count] > 0) {
-            HyBidVASTAd *firstCachedAd = [[self.hyBidVastModel ads] firstObject];
-            HyBidVASTCreative *cachedCreative;
-            
-            for (HyBidVASTCreative *creative in [[firstCachedAd inLine] creatives]) {
-                if ([creative linear] != nil) {
-                    cachedCreative = creative;
-                    break;
-                }
-            }
+            HyBidVASTLinear *cachedLinear = [[self.hyBidVastModel playedAd] inLineLinear];
             NSOrderedSet *vastSet = [[NSOrderedSet alloc] initWithArray:self.videoAdCacheItem.vastModel.vastArray];
             self.vastCachedArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
 
             self.events = [self setTrackingEvents: self.vastCachedArray];
             self.vastEventProcessor = [self createVASTEventProcessor];
+            [self trackSkippedAdErrorsOfVASTModel:self.hyBidVastModel];
             [self applySkipOffsetFromVastArray:self.vastCachedArray];
 
-            HyBidVASTLinear *cachedLinear = [cachedCreative linear];
-            
             HyBidVASTMediaFiles *cachedMediaFiles = [cachedLinear mediaFiles];
             NSString *mediaUrl = [HyBidVASTMediaFilePicker pick:[cachedMediaFiles mediaFiles]].url;
             
-            if ([self.videoAdCacheItem.vastModel ads].count > 0) {
-                if(!mediaUrl) {
-                    [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find a compatible media file."];
-                    NSError *mediaNotFoundError = [NSError errorWithDomain:@"Not found compatible media with this device." code:HyBidErrorCodeInternal userInfo:nil];
-                    [self invokeDidFailLoadingWithError:mediaNotFoundError errorType:HyBidVASTInLineLevelError];
-                } else {
-                    if (mediaUrl != nil && ![mediaUrl isEqualToString:@""]) {
-                        NSString *decodedMediaUrl = [mediaUrl stringByRemovingPercentEncoding];
-                        if ([mediaUrl isEqualToString:decodedMediaUrl]) {
-                            mediaUrl = [mediaUrl stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
-                        }
-                        [self createVideoPlayerWithVideoUrl:[[NSURL alloc] initWithString: mediaUrl]];
-                    }
-                }
+            if(!mediaUrl) {
+                [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find a compatible media file."];
+                NSError *mediaNotFoundError = [NSError errorWithDomain:@"Not found compatible media with this device." code:HyBidErrorCodeInternal userInfo:nil];
+                [self invokeDidFailLoadingWithError:mediaNotFoundError errorType:HyBidVASTInLineLevelError errorCode:[self errorCodeForAdWithoutMediaFile:[self.hyBidVastModel playedAd]]];
             } else {
-                [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"VAST does not contain any ads."];
-                NSError *noAdFoundError = [NSError errorWithDomain:@"VAST does not contain any ads." code:HyBidErrorCodeNullAd userInfo:nil];
-                [self invokeDidFailLoadingWithError:noAdFoundError errorType:HyBidVASTAdLevelError];
+                if (mediaUrl != nil && ![mediaUrl isEqualToString:@""]) {
+                    NSString *decodedMediaUrl = [mediaUrl stringByRemovingPercentEncoding];
+                    if ([mediaUrl isEqualToString:decodedMediaUrl]) {
+                        mediaUrl = [mediaUrl stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+                    }
+                    [self createVideoPlayerWithVideoUrl:[[NSURL alloc] initWithString: mediaUrl]];
+                }
             }
+        } else {
+            [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"VAST does not contain any ads."];
+            NSError *noAdFoundError = [NSError errorWithDomain:@"VAST does not contain any ads." code:HyBidErrorCodeNullAd userInfo:nil];
+            [self invokeDidFailLoadingWithError:noAdFoundError errorType:HyBidVASTWrapperLevelError errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
         }
     } else if (self.vastUrl || self.vastString) {
-        if (!self.vastParser) {
-            self.vastParser = [[HyBidVASTParser alloc] init];
-        }
+        // A parser per load: a load started before this one can't share its state, and its late result is told
+        // apart below. close (e.g. after the load timeout) drops the parser too.
+        HyBidVASTParser *parser = [[HyBidVASTParser alloc] init];
+        self.vastParser = parser;
         [self startLoadTimeoutTimer];
+        // The parse ends before the load timer fires, so a Wrapper chain that runs out of time still gets its 301.
+        parser.loadTimeout = MAX(self.loadTimeout - PNLiteVASTPlayerParseTimeoutMargin, self.loadTimeout / 2);
         __weak PNLiteVASTPlayerViewController *weakSelf = self;
+        // Made now, not in the block: by the time a slow chain fails the player can be closed and released, and the
+        // Error URLs must still go out. Its delegate is weak, so it doesn't keep the player.
+        HyBidVASTEventProcessor *lateFailureProcessor = [self createVASTEventProcessor];
         HyBidVastParserCompletionBlock completion = ^(HyBidVASTModel *model, HyBidVASTParserError *error) {
+            // Weak in the block: a strong capture kept a closed player alive until a slow Wrapper chain ended.
+            __strong PNLiteVASTPlayerViewController *strongSelf = weakSelf;
+            if (strongSelf.vastParser != parser) {
+                // The load is over (close after a timeout or failure, or the player is gone), but a Wrapper chain
+                // that fails late still reports its Error URLs. The delegate is not told again.
+                if (!model && error.errorTagURLs.count > 0) {
+                    [lateFailureProcessor sendVASTErrorUrls:error.errorTagURLs
+                                                   withType:HyBidVASTParserErrorURL
+                                                  errorCode:error.vastErrorCode];
+                }
+                return;
+            }
             if (!model) {
+                // The parser error already has the publisher code (6 no-fill, 2 broken XML, 32 fetch failure, ...),
+                // the same the ad request path reports, so mediation sees one code per creative with auto-cache on or off.
+                NSInteger code = error ? error.code : HyBidErrorCodeInternal;
                 NSError *parseError = [NSError errorWithDomain:[NSString stringWithFormat:@"%ld", (long)error.parserErrorType]
-                                                          code:HyBidErrorCodeInternal
+                                                          code:code
                                                       userInfo:nil];
-                [weakSelf invokeDidFailLoadingWithError:parseError errorType:HyBidVASTAdLevelError];
+                // No model, so the error pixels come with the parser error, as on the ad request paths.
+                if (!weakSelf.vastEventProcessor) {
+                    weakSelf.vastEventProcessor = [weakSelf createVASTEventProcessor];
+                }
+                [weakSelf.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
+                [weakSelf invokeDidFailLoadingWithError:parseError errorType:HyBidVASTAdLevelError errorCode:error.vastErrorCode];
             } else {
+                // Set before the Ad check, the error pixels of a VAST without an Ad are read from it too.
+                NSOrderedSet *vastSet = [[NSOrderedSet alloc] initWithArray:model.vastArray];
+                weakSelf.vastArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
+
                 if ([[model ads] count] > 0) {
-                    HyBidVASTAd *firstAd = [[model ads] firstObject];
-                    HyBidVASTCreative *adCreative;
-                    
-                    for (HyBidVASTCreative *creative in [[firstAd inLine] creatives]) {
-                        if ([creative linear] != nil) {
-                            adCreative = creative;
-                            break;
-                        }
-                    }
-                    
-                    HyBidVASTLinear *linear = [adCreative linear];
+                    HyBidVASTAd *playedAd = [model playedAd];
+                    HyBidVASTLinear *linear = [playedAd inLineLinear];
                     HyBidVASTMediaFiles *mediaFiles = [linear mediaFiles];
-                    
+
                     NSString *mediaUrl = [HyBidVASTMediaFilePicker pick:[mediaFiles mediaFiles]].url;
                     weakSelf.hyBidVastModel = model;
 
-                    NSOrderedSet *vastSet = [[NSOrderedSet alloc] initWithArray:self.vastParser.vastArray];
-                    self.vastArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
+                    strongSelf.events = [strongSelf setTrackingEvents:strongSelf.vastArray];
+                    weakSelf.vastEventProcessor = [strongSelf createVASTEventProcessor];
+                    [strongSelf trackSkippedAdErrorsOfVASTModel:model];
                     
-                    self.events = [self setTrackingEvents:self.vastArray];
-                    weakSelf.vastEventProcessor = [[HyBidVASTEventProcessor alloc] initWithEventsDictionary:self.events progressEventsDictionary:self.progressTrackingEvents delegate:self];
+                    [strongSelf applySkipOffsetFromVastArray:strongSelf.vastArray];
                     
-                    [self applySkipOffsetFromVastArray:self.vastArray];
-                    
-                    if ([firstAd wrapper]) {
-                        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find an InLine ad."];
+                    if ([playedAd wrapper]) {
+                        [HyBidLogger errorLogFromClass:NSStringFromClass([strongSelf class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find an InLine ad."];
                     }
                     
-                    [self fetchEndCards];
+                    [strongSelf fetchEndCards];
                         
                     if(!mediaUrl) {
-                        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find a compatible media file."];
+                        [HyBidLogger errorLogFromClass:NSStringFromClass([strongSelf class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Did not find a compatible media file."];
                         NSError *mediaNotFoundError = [NSError errorWithDomain:@"Not found compatible media with this device." code:HyBidErrorCodeInternal userInfo:nil];
-                        [weakSelf invokeDidFailLoadingWithError:mediaNotFoundError errorType:HyBidVASTInLineLevelError];
+                        [weakSelf invokeDidFailLoadingWithError:mediaNotFoundError errorType:HyBidVASTInLineLevelError errorCode:[weakSelf errorCodeForAdWithoutMediaFile:playedAd]];
                     } else {
                         if (mediaUrl != nil && ![mediaUrl isEqualToString:@""]) {
                             NSString *decodedMediaUrl = [mediaUrl stringByRemovingPercentEncoding];
@@ -2105,9 +2394,9 @@ typedef enum {
                         }
                     }
                 } else {
-                    [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"VAST does not contain any ads."];
+                    [HyBidLogger errorLogFromClass:NSStringFromClass([strongSelf class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"VAST does not contain any ads."];
                     NSError *noAdFoundError = [NSError errorWithDomain:@"VAST does not contain any ads." code:HyBidErrorCodeNullAd userInfo:nil];
-                    [weakSelf invokeDidFailLoadingWithError:noAdFoundError errorType:HyBidVASTAdLevelError];
+                    [weakSelf invokeDidFailLoadingWithError:noAdFoundError errorType:HyBidVASTWrapperLevelError errorCode:HyBidVASTErrorCodeNoAdsAfterWrapper];
                 }
             }
         };
@@ -2119,7 +2408,7 @@ typedef enum {
             [self.vastParser parseWithData:[self.vastString dataUsingEncoding:NSUTF8StringEncoding] completion:completion];
         } else {
             NSError *unexpectedError = [NSError errorWithDomain:@"Unexpected Error." code:HyBidErrorCodeInternal userInfo:nil];
-            [self invokeDidFailLoadingWithError:unexpectedError errorType:HyBidVASTAdLevelError];
+            [self invokeDidFailLoadingWithError:unexpectedError errorType:HyBidVASTAdLevelError errorCode:HyBidVASTErrorCodeUndefined];
         }
     } else {
         [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"VAST is nil and required."];
@@ -2233,9 +2522,9 @@ typedef enum {
 - (HyBidVASTAd *)getVastAd
 {
     if (self.videoAdCacheItem.vastModel) {
-        return self.vastAd = [[self.videoAdCacheItem.vastModel ads] firstObject];
+        return self.vastAd = [self.videoAdCacheItem.vastModel playedAd];
     } else if ([[self.hyBidVastModel ads] count] > 0) {
-        return self.vastAd = [[self.hyBidVastModel ads] firstObject];
+        return self.vastAd = [self.hyBidVastModel playedAd];
     } else {
         return nil;
     }
@@ -2247,31 +2536,25 @@ typedef enum {
 
     if (vastArray != nil && vastArray.count != 0) {
         for (NSData *vast in vastArray) {
-            NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-            HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-            NSArray *result = [[parser rootElement] query:@"Ad"];
-            
-            for (int i = 0; i < [result count]; i++) {
-                HyBidVASTAd *ad = result[i] ? [[HyBidVASTAd alloc] initWithXMLElement:result[i]] : nil;
-                
-                if ([ad wrapper] != nil) {
-                    [self processCreatives:[[ad wrapper] creatives] intoDictionary:eventsDictionary];
-                    if (ad.wrapper.impressions && ad.wrapper.impressions.count != 0) {
-                        for (HyBidVASTImpression *impression in ad.wrapper.impressions) {
-                            NSString *url = impression.url;
-                            if (url && url.length != 0) {
-                                [self.vastImpressions addObject: url];
-                            }
+            HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+
+            if ([ad wrapper] != nil) {
+                [self processCreatives:[[ad wrapper] creatives] intoDictionary:eventsDictionary];
+                if (ad.wrapper.impressions && ad.wrapper.impressions.count != 0) {
+                    for (HyBidVASTImpression *impression in ad.wrapper.impressions) {
+                        NSString *url = impression.url;
+                        if (url && url.length != 0) {
+                            [self.vastImpressions addObject: url];
                         }
                     }
-                } else if ([ad inLine] != nil) {
-                    [self processCreatives:[[ad inLine] creatives] intoDictionary:eventsDictionary];
-                    if (ad.inLine.impressions && ad.inLine.impressions.count != 0) {
-                        for (HyBidVASTImpression *impression in ad.inLine.impressions) {
-                            NSString *url = impression.url;
-                            if (url && url.length != 0) {
-                                [self.vastImpressions addObject: url];
-                            }
+                }
+            } else if ([ad inLine] != nil) {
+                [self processCreatives:[[ad inLine] creatives] intoDictionary:eventsDictionary];
+                if (ad.inLine.impressions && ad.inLine.impressions.count != 0) {
+                    for (HyBidVASTImpression *impression in ad.inLine.impressions) {
+                        NSString *url = impression.url;
+                        if (url && url.length != 0) {
+                            [self.vastImpressions addObject: url];
                         }
                     }
                 }
@@ -2340,50 +2623,42 @@ typedef enum {
     dispatch_group_t group = dispatch_group_create();
 
     for (NSData *vast in vastArray){
-        NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-        HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-        NSArray *result = [[parser rootElement] query:@"Ad"];
-        for (int i = 0; i < [result count]; i++) {
-            HyBidVASTAd * ad;
-            if (result[i]) {
-                ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i]];
-            }
-            if ([ad wrapper] != nil) {
-                NSArray<HyBidVASTCreative *> *creatives = [[ad wrapper] creatives];
-                self.ctaButton = [[ad wrapper] ctaButton];
-                for (HyBidVASTCreative *creative in creatives) {
-                    if ([creative companionAds] != nil) {
-                        companionAds = [creative companionAds];
-                        companion = [self.endCardManager pickBestCompanionFromCompanionAds:companionAds];
-                        dispatch_group_enter(group);
-                        [self.endCardManager addCompanion:companion completion:^{
-                            dispatch_group_leave(group);
-                        }];
-                        for (HyBidVASTCompanion *companion in [companionAds companions]) {
-                            NSString *companionClickThrougContent = [[companion companionClickThrough] content];
-                            if (companionClickThrougContent) {
-                                [self.vastCompanionsClicksThrough addObject: companionClickThrougContent];
-                            }
+        HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+        if ([ad wrapper] != nil) {
+            NSArray<HyBidVASTCreative *> *creatives = [[ad wrapper] creatives];
+            self.ctaButton = [[ad wrapper] ctaButton];
+            for (HyBidVASTCreative *creative in creatives) {
+                if ([creative companionAds] != nil) {
+                    companionAds = [creative companionAds];
+                    companion = [self.endCardManager pickBestCompanionFromCompanionAds:companionAds];
+                    dispatch_group_enter(group);
+                    [self.endCardManager addCompanion:companion completion:^{
+                        dispatch_group_leave(group);
+                    }];
+                    for (HyBidVASTCompanion *companion in [companionAds companions]) {
+                        NSString *companionClickThrougContent = [[companion companionClickThrough] content];
+                        if (companionClickThrougContent) {
+                            [self.vastCompanionsClicksThrough addObject: companionClickThrougContent];
                         }
                     }
                 }
             }
-            if ([ad inLine] != nil) {
-                self.ctaButton = [[ad inLine] ctaButton];
-                NSArray<HyBidVASTCreative *> *creatives = [[ad inLine] creatives];
-                for (HyBidVASTCreative *creative in creatives) {
-                    if ([creative companionAds] != nil) {
-                        companionAds = [creative companionAds];
-                        companion = [self.endCardManager pickBestCompanionFromCompanionAds:companionAds];
-                        dispatch_group_enter(group);
-                        [self.endCardManager addCompanion:companion completion:^{
-                            dispatch_group_leave(group);
-                        }];
-                        for (HyBidVASTCompanion *companion in [companionAds companions]) {
-                            NSString *companionClickThrougContent = [[companion companionClickThrough] content];
-                            if (companionClickThrougContent) {
-                                [self.vastCompanionsClicksThrough addObject: companionClickThrougContent];
-                            }
+        }
+        if ([ad inLine] != nil) {
+            self.ctaButton = [[ad inLine] ctaButton];
+            NSArray<HyBidVASTCreative *> *creatives = [[ad inLine] creatives];
+            for (HyBidVASTCreative *creative in creatives) {
+                if ([creative companionAds] != nil) {
+                    companionAds = [creative companionAds];
+                    companion = [self.endCardManager pickBestCompanionFromCompanionAds:companionAds];
+                    dispatch_group_enter(group);
+                    [self.endCardManager addCompanion:companion completion:^{
+                        dispatch_group_leave(group);
+                    }];
+                    for (HyBidVASTCompanion *companion in [companionAds companions]) {
+                        NSString *companionClickThrougContent = [[companion companionClickThrough] content];
+                        if (companionClickThrougContent) {
+                            [self.vastCompanionsClicksThrough addObject: companionClickThrougContent];
                         }
                     }
                 }
@@ -2435,7 +2710,7 @@ typedef enum {
     HyBidSKAdNetworkViewController.shared.avoidAutoStoreKitPresentationAfterReplay = NO;
     HyBidEndCard *endCard;
     NSUInteger endCardCount;
-    [[HyBidInterruptionHandler shared] deactivateContext:HyBidAdContextVastPlayer];
+    [self deactivateInterruptionContext];
     [self.endCards sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"isCustomEndCard" ascending:YES]]];
     if (self.ad.hasCustomEndCard) {
         endCard = [self.endCards firstObject];
@@ -2513,6 +2788,11 @@ typedef enum {
 }
 
 - (void)triggerAutoStorekitPage {
+    // The ad is closing once StoreKit answers (VMI-1930), so the SDK's own App Store page must not open over the app
+    if (self.isCloseHeldForSKOverlayPresentation) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Not opening the App Store page: the ad's close waits for the SKOverlay presentation."];
+        return;
+    }
     HyBidSkAdNetworkModel *skAdNetworkModel = self.ad.isUsingOpenRTB ? [self.ad getOpenRTBSkAdNetworkModel] : [self.ad getSkAdNetworkModel];
     NSMutableDictionary* productParams = [[skAdNetworkModel getStoreKitParameters] mutableCopy];
    
@@ -2712,6 +2992,10 @@ typedef enum {
 }
 
 - (void)endCardViewReplayButtonClicked {
+    if (self.hasPlaybackFailed) {
+        [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Replay ignored: the video failed to play."];
+        return;
+    }
     self.interruptionHandlerActivated = NO;
     self.adHasBeenReplayed = YES;
     [self invokeDidVASTPlayerReplay];
@@ -2803,9 +3087,8 @@ typedef enum {
 }
 
 - (void)loadTimeoutFired {
-    [self close];
     NSError *error = [NSError errorWithDomain:@"Video load timeout." code:HyBidErrorCodeInternal userInfo:nil];
-    [self invokeDidFailLoadingWithError:error errorType:HyBidVASTAdLevelError];
+    [self invokeDidFailLoadingWithError:error errorType:HyBidVASTInLineLevelError errorCode:HyBidVASTErrorCodeMediaFileTimeout];
 }
 
 #pragma mark - CALLBACKS -
@@ -2836,10 +3119,21 @@ typedef enum {
     }
 }
 
+- (BOOL)isHostDismissedOrBeingDismissed {
+    if (!self.parentViewController) { return NO; }
+    UIViewController *root = self;
+    for (UIViewController *vc = self; vc; vc = vc.parentViewController) {
+        if (vc.isBeingDismissed) { return YES; }
+        root = vc;
+    }
+    return !root.presentingViewController && !root.viewIfLoaded.window;
+}
+
 - (void)resumeAd {
+    self.resumesOnNextAppearance = NO;
     if (self.currentState == PNLiteVASTPlayerState_PAUSE) {
         [self setState:PNLiteVASTPlayerState_PLAY];
-    } else if (self.currentState == PNLiteVASTPlayerState_PLAY && self.player.rate <= 0.0f && self.shown) {
+    } else if (self.currentState == PNLiteVASTPlayerState_PLAY && self.player.rate <= 0.0f && self.shown && !self.hasPlaybackFailed && ![self isHostDismissedOrBeingDismissed]) {
         [self.player play];
     }
 }
@@ -2924,10 +3218,29 @@ typedef enum {
     if ([skAdNetworkModel.productParameters objectForKey:HyBidSKAdNetworkParameter.click] != [NSNull null] && [[skAdNetworkModel.productParameters objectForKey:HyBidSKAdNetworkParameter.click] boolValue]) {
         
         NSNumber *adAssetGroupID = self.ad.assetGroupID;
-        if(adAssetGroupID.integerValue == VAST_INTERSTITIAL || adAssetGroupID.integerValue == VAST_REWARDED) {
+        if(adAssetGroupID.integerValue == VAST_INTERSTITIAL) {
             
             [self trackClickForSKOverlayWithClickType: HyBidSKOverlayAutomaticCLickVideo isFirstPresentation:isFirstPresentation];
         }
+    }
+}
+
+// The ad asked to close and the close waits for StoreKit, so nothing the user opens on the ad counts as a click.
+// The SKOverlay automatic click still counts: the close waits so the overlay shows first and keeps that click.
+- (BOOL)isCreativeClickIgnoredWhileCloseIsHeld {
+    if (!self.isCloseHeldForSKOverlayPresentation) { return NO; }
+    [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ignoring a click: the close waits for the SKOverlay presentation."];
+    return YES;
+}
+
+- (void)skOverlayPresentationInFlightDidChange:(BOOL)isInFlight {
+    self.isSKOverlayPresentationInFlight = isInFlight;
+    // Not drawn and inert rather than hidden: a hidden X lets the tap reach the video, which opens the offer
+    self.ownCloseButton.inert = isInFlight;
+    self.skipOverlay.inert = isInFlight;
+    if (!isInFlight && self.isCloseHeldForSKOverlayPresentation) {
+        self.isCloseHeldForSKOverlayPresentation = NO;
+        [self invokeDidClose];
     }
 }
 

@@ -23,6 +23,8 @@ NSTimeInterval const PNLiteContentViewClosingTime = 3.0f;
 CGFloat standardScreenWidth = 428.0;
 CGFloat const HyBidIconMaximumWidth = 120.0f;
 CGFloat const HyBidIconMaximumHeight = 30.0f;
+// The icon is never drawn larger than HyBidIconMaximumWidth pt, so 3x that is enough pixels on any screen.
+CGFloat const HyBidIconMaximumPixelSize = HyBidIconMaximumWidth * 3.0f;
 
 @interface HyBidContentInfoView () <PNLiteOrientationManagerDelegate, HyBidAdFeedbackViewDelegate>
 
@@ -38,6 +40,7 @@ CGFloat const HyBidIconMaximumHeight = 30.0f;
 @property (nonatomic, assign) BOOL adFeedbackViewRequested;
 @property (nonatomic, assign) CGFloat xPosition;
 @property (nonatomic, assign) BOOL isRenderable;
+@property (nonatomic, assign) BOOL iconDownloadStarted;
 
 @end
 
@@ -118,22 +121,18 @@ CGFloat const HyBidIconMaximumHeight = 30.0f;
 
 - (void)downloadImageWithURL:(NSURL *)url completionBlock:(void (^)(BOOL succeeded, NSData *image))completionBlock
 {
-    dispatch_async(dispatch_get_global_queue(0,0), ^{
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        
-        NSURLSessionDataTask *dataTask = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            if (!error) {
-                completionBlock(YES, data);
-            } else{
-                if ([HyBidSDKConfig sharedConfig].reporting) {
-                    HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.ERROR errorMessage: error.localizedDescription properties:nil];
-                    [[HyBid reportingManager] reportEventFor:reportingEvent];
-                }
-                completionBlock(NO, nil);
+    // Byte limit: the response is cancelled as soon as it passes HyBidImageLoader.iconMaximumByteCount (VMI-1805).
+    [HyBidImageLoader downloadDataFrom:url maximumByteCount:HyBidImageLoader.iconMaximumByteCount completion:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (!error) {
+            completionBlock(YES, data);
+        } else{
+            if ([HyBidSDKConfig sharedConfig].reporting) {
+                HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.ERROR errorMessage: error.localizedDescription properties:nil];
+                [[HyBid reportingManager] reportEventFor:reportingEvent];
             }
-        }];
-        [dataTask resume];
-    });
+            completionBlock(NO, nil);
+        }
+    }];
 }
 
 - (void)downloadCustomContentInfoViewIconWithCompletionBlock:(void (^)(BOOL isFinished))completionBlock
@@ -149,8 +148,9 @@ CGFloat const HyBidIconMaximumHeight = 30.0f;
         if(iconURL){
             [self downloadImageWithURL:iconURL completionBlock:^(BOOL succeeded, NSData *data) {
                 if (data) {
+                    UIImage *iconImage = [HyBidContentInfoView downsampledIconImageWithData:data];
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        self.iconImage = [UIImage imageWithData: data];
+                        self.iconImage = iconImage;
                         self.isRenderable = self.iconImage ? YES : NO;
                         completionBlock(YES);
                     });
@@ -166,9 +166,23 @@ CGFloat const HyBidIconMaximumHeight = 30.0f;
     }
 }
 
+// The icon comes from the ad response, so its size is not under our control. Decode it straight to
+// display size instead of letting UIImageView decode it at full resolution (VMI-1805).
++ (UIImage *)downsampledIconImageWithData:(NSData *)data
+{
+    UIImage *image = [HyBidImageLoader downsampledImageWith:data maximumPixelSize:HyBidIconMaximumPixelSize];
+    if (!image && data.length > 0) {
+        [HyBidLogger warningLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Content info icon is not supported, using the default icon."];
+    }
+    return image;
+}
+
 - (void)didMoveToWindow
 {
-    if (!self.closeButtonTapped) {
+    // Also called when the view leaves the window (e.g. the ad is closed): download the icon only once,
+    // when the view is actually shown (VMI-1805).
+    if (self.window && !self.closeButtonTapped && !self.iconDownloadStarted) {
+        self.iconDownloadStarted = YES;
         [self downloadCustomContentInfoViewIconWithCompletionBlock:^(BOOL isFinished) {
             [self configureView];
         }];

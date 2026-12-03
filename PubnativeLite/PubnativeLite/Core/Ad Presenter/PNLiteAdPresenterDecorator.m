@@ -5,6 +5,7 @@
 //
 
 #import "PNLiteAdPresenterDecorator.h"
+#import "HyBidAdPresenter+Internal.h"
 #import "HyBidViewabilityAdSession.h"
 #import "HyBid.h"
 #import "PNLiteImpressionTracker.h"
@@ -51,6 +52,12 @@ NSString * const kUserDefaultsHyBidPreviousBannerPresenterDecoratorKey = @"kUser
     self.impressionConfirmed = NO;
 }
 
+- (void)setDelegate:(NSObject<HyBidAdPresenterDelegate> *)delegate {
+    [super setDelegate:delegate];
+    // callbacks are forwarded through adPresenterDelegate, so keep both in sync
+    self.adPresenterDelegate = delegate;
+}
+
 - (void)load {
     [self.adPresenter load];
 }
@@ -72,6 +79,15 @@ NSString * const kUserDefaultsHyBidPreviousBannerPresenterDecoratorKey = @"kUser
     self.impressionTracker = nil;
     
     [self.adPresenter stopTracking];
+}
+
+- (void)tearDown {
+    if (self.impressionTracker) {
+        [self.impressionTracker clear];
+    }
+    self.impressionTracker = nil;
+
+    [self.adPresenter tearDown];
 }
 
 - (instancetype)initWithAdPresenter:(HyBidAdPresenter *)adPresenter

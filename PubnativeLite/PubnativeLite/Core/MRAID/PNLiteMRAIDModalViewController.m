@@ -14,11 +14,19 @@
     #import "HyBid-Swift.h"
 #endif
 
+typedef NS_ENUM(NSUInteger, PNLiteMRAIDOrientationRepresent) {
+    PNLiteMRAIDOrientationRepresentNone,
+    PNLiteMRAIDOrientationRepresentPending,
+    PNLiteMRAIDOrientationRepresentInFlight,
+    PNLiteMRAIDOrientationRepresentPresenting
+};
+
 @interface PNLiteMRAIDModalViewController () {
     BOOL isStatusBarHidden;
     BOOL hasViewAppeared;
     BOOL hasRotated;
-    
+    PNLiteMRAIDOrientationRepresent orientationRepresent;
+
     PNLiteMRAIDOrientationProperties *orientationProperties;
     UIInterfaceOrientation preferredOrientation;
 }
@@ -89,6 +97,10 @@
     [super viewDidAppear:animated];
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"%@ %@", [self.class description], NSStringFromSelector(_cmd)]];
     hasViewAppeared = YES;
+    if (orientationRepresent == PNLiteMRAIDOrientationRepresentPending) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self runOrientationRepresent]; });
+        return;
+    }
     
     if (hasRotated) {
         [self.delegate mraidModalViewControllerDidRotate:self];
@@ -98,6 +110,13 @@
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed && !self.isRepresentingForOrientation) {
+        [self.delegate mraidModalViewControllerDidDismiss:self];
+    }
 }
 
 // This is to hide the status bar on iOS 7.
@@ -264,7 +283,7 @@
                 preferredOrientationString = @"UIInterfaceOrientationLandscapeRight";
             }
             NSArray *supportedOrientationsInPlist = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UISupportedInterfaceOrientations"];
-            BOOL isSupported = [supportedOrientationsInPlist containsObject:preferredOrientationString];
+            BOOL isSupported = preferredOrientationString && [supportedOrientationsInPlist containsObject:preferredOrientationString];
             if (!isSupported) {
                 // use the first supported orientation in the plist
                 preferredOrientationString = supportedOrientationsInPlist[0];
@@ -296,34 +315,66 @@
         return;
     }
     
-    UIViewController *presentingVC;
-    if ([self respondsToSelector:@selector(presentingViewController)]) {
-        // iOS 5+
-        presentingVC = self.presentingViewController;
-    } else {
-        // iOS 4
-        presentingVC = self.parentViewController;
-    }
-    
-    if ([self respondsToSelector:@selector(presentViewController:animated:completion:)] &&
-        [self respondsToSelector:@selector(dismissViewControllerAnimated:completion:)]) {
-        // iOS 6+
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self dismissViewControllerAnimated:NO completion:^{
-                [presentingVC presentViewController:self animated:NO completion:nil];
-            }];
-        });
-    } else {
-        // < iOS 6
-        // Turn off the warning about using a deprecated method.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [self dismissModalViewControllerAnimated:NO];
-        [presentingVC presentModalViewController:self animated:NO];
-#pragma clang diagnostic pop
-    }
-    
+    [self requestOrientationRepresent];
     hasRotated = YES;
+}
+
+- (BOOL)isRepresentingForOrientation {
+    return orientationRepresent == PNLiteMRAIDOrientationRepresentInFlight || orientationRepresent == PNLiteMRAIDOrientationRepresentPresenting;
+}
+
+- (BOOL)isPresentingForOrientation {
+    return orientationRepresent == PNLiteMRAIDOrientationRepresentPresenting;
+}
+
+- (void)requestOrientationRepresent {
+    if (orientationRepresent != PNLiteMRAIDOrientationRepresentNone) {
+        return;
+    }
+    orientationRepresent = PNLiteMRAIDOrientationRepresentPending;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self runOrientationRepresent]; });
+}
+
+- (void)runOrientationRepresent {
+    if (orientationRepresent != PNLiteMRAIDOrientationRepresentPending || self.isBeingPresented) {
+        return;
+    }
+    UIViewController *presentingVC = self.presentingViewController;
+    if (!presentingVC || !self.delegate || self.presentedViewController || self.isBeingDismissed) {
+        orientationRepresent = PNLiteMRAIDOrientationRepresentNone;
+        return;
+    }
+    orientationRepresent = PNLiteMRAIDOrientationRepresentInFlight;
+    [self dismissViewControllerAnimated:NO completion:^{
+        [self representFromViewController:presentingVC];
+    }];
+}
+
+- (void)representFromViewController:(UIViewController *)presentingVC {
+    if (!self.delegate || self.presentingViewController) {
+        [self endOrientationRepresent];
+        return;
+    }
+    if (!presentingVC.viewIfLoaded.window || presentingVC.presentedViewController) {
+        [self endOrientationRepresent];
+        [self.delegate mraidModalViewControllerDidDismiss:self];
+        return;
+    }
+    orientationRepresent = PNLiteMRAIDOrientationRepresentPresenting;
+    [presentingVC presentViewController:self animated:NO completion:^{
+        [self endOrientationRepresent];
+    }];
+    if (!self.presentingViewController) {
+        [self endOrientationRepresent];
+        [self.delegate mraidModalViewControllerDidDismiss:self];
+    }
+}
+
+- (void)endOrientationRepresent {
+    orientationRepresent = PNLiteMRAIDOrientationRepresentNone;
+    void (^after)(void) = self.afterOrientationRepresent;
+    self.afterOrientationRepresent = nil;
+    if (after) { after(); }
 }
 
 - (NSString *)stringfromUIInterfaceOrientation:(UIInterfaceOrientation)interfaceOrientation {

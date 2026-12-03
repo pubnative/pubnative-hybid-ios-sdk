@@ -7,8 +7,11 @@
 #import "PNLiteDemoMainViewController.h"
 #import "PNLiteDemoSettings.h"
 #import "UITextField+KeyboardDismiss.h"
+#import <StoreKit/StoreKit.h>
 
-@interface PNLiteDemoMainViewController () <UITextFieldDelegate>
+static NSInteger const kPublisherStoreKitItemIdentifier = 1094591345;
+
+@interface PNLiteDemoMainViewController () <UITextFieldDelegate, SKStoreProductViewControllerDelegate>
 
 @property (weak, nonatomic) IBOutlet UITextField *zoneIDTextField;
 @property (weak, nonatomic) IBOutlet UIButton *standaloneButton;
@@ -28,6 +31,20 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self.zoneIDTextField addDismissKeyboardButtonWithTitle:@"Done" withTarget:self withSelector:@selector(dismissKeyboard)];
+    UIBarButtonItem *publisherStoreKitButton = [[UIBarButtonItem alloc] initWithTitle:@"App Store"
+                                                                                style:UIBarButtonItemStylePlain
+                                                                               target:self
+                                                                               action:@selector(publisherStoreKitButtonTouchUpInside)];
+    publisherStoreKitButton.accessibilityIdentifier = @"publisherStoreKitButton";
+    self.navigationItem.rightBarButtonItems = [(self.navigationItem.rightBarButtonItems ?: @[]) arrayByAddingObject:publisherStoreKitButton];
+}
+
+- (void)publisherStoreKitButtonTouchUpInside {
+    SKStoreProductViewController *storeProductViewController = [[SKStoreProductViewController alloc] init];
+    storeProductViewController.delegate = self;
+    [storeProductViewController loadProductWithParameters:@{SKStoreProductParameterITunesItemIdentifier: @(kPublisherStoreKitItemIdentifier)}
+                                          completionBlock:nil];
+    [self presentViewController:storeProductViewController animated:YES completion:nil];
 }
 
 - (void)dismissKeyboard {
@@ -56,6 +73,12 @@
     UIAlertAction * dismissAction = [UIAlertAction actionWithTitle:@"Dismiss" style:UIAlertActionStyleCancel handler:nil];
     [publisherModeAlert addAction:dismissAction];
     [self presentViewController:publisherModeAlert animated:YES completion:nil];
+}
+
+#pragma mark SKStoreProductViewControllerDelegate
+
+- (void)productViewControllerDidFinish:(SKStoreProductViewController *)viewController {
+    [viewController dismissViewControllerAnimated:YES completion:nil];
 }
 
 #pragma mark UITextFieldDelegate

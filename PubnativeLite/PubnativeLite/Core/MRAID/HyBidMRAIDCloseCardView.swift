@@ -119,12 +119,17 @@ public class HyBidMRAIDCloseCardView: UIView {
         
         guard let url = URL(string: url) else { return }
         
-        URLSession.shared.dataTask(with: url) { data, response, error in
-            guard let data = data, error == nil else { return }
+        // The icon comes from the ad response: download it with a byte limit and decode it to display size (VMI-1805).
+        // w/h also come from the ad response: keep the decode size between 1 pt and the screen size.
+        let screenSize = UIScreen.main.bounds.size
+        let iconSize = min(max(CGFloat(max(width, height)), 1), max(screenSize.width, screenSize.height))
+        let maximumPixelSize = iconSize * UIScreen.main.scale
+        HyBidImageLoader.loadImage(from: url, maximumByteCount: HyBidImageLoader.iconMaximumByteCount, maximumPixelSize: maximumPixelSize) { icon, _ in
+            guard let icon else { return }
             DispatchQueue.main.async {
-                self.iconImageView.image = UIImage(data: data)
+                self.iconImageView.image = icon
             }
-        }.resume()
+        }
     }
     
     func setRatingValues(){

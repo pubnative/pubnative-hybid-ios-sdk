@@ -52,4 +52,12 @@ final class HyBidInternalWebBrowserTests: XCTestCase {
     func test_shared_isSingleton() {
         XCTAssertTrue(HyBidInternalWebBrowser.shared === HyBidInternalWebBrowser.shared)
     }
+
+    // Without inline playback, iPhone forces any autoplaying landing page video into the native fullscreen player.
+    func test_internalWebView_allowsInlineMediaPlayback() throws {
+        let storyboard = UIStoryboard(name: "HyBidInternalWebBrowser", bundle: Bundle(for: HyBidInternalWebBrowserViewController.self))
+        let viewController = try XCTUnwrap(storyboard.instantiateViewController(withIdentifier: "HyBidInternalWebBrowserViewController") as? HyBidInternalWebBrowserViewController)
+        viewController.loadViewIfNeeded()
+        XCTAssertTrue(viewController.internalWebView.configuration.allowsInlineMediaPlayback)
+    }
 }

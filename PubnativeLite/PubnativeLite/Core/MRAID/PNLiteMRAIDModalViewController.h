@@ -12,13 +12,17 @@
 @protocol PNLiteMRAIDModalViewControllerDelegate <NSObject>
 
 - (void)mraidModalViewControllerDidRotate:(PNLiteMRAIDModalViewController *)modalViewController;
+- (void)mraidModalViewControllerDidDismiss:(PNLiteMRAIDModalViewController *)modalViewController;
 
 @end
 
 @interface PNLiteMRAIDModalViewController : UIViewController
 
-@property (nonatomic, unsafe_unretained) id<PNLiteMRAIDModalViewControllerDelegate> delegate;
+@property (nonatomic, weak) id<PNLiteMRAIDModalViewControllerDelegate> delegate;
 @property (nonatomic, assign) BOOL willShowFeedbackScreen;
+@property (nonatomic, readonly) BOOL isRepresentingForOrientation;
+@property (nonatomic, readonly) BOOL isPresentingForOrientation;
+@property (nonatomic, copy) void (^afterOrientationRepresent)(void);
 
 
 - (id)initWithOrientationProperties:(PNLiteMRAIDOrientationProperties *)orientationProperties;

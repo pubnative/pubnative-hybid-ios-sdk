@@ -9,6 +9,7 @@
 #import <XCTest/XCTest.h>
 #import "HyBidVASTParser.h"
 #import "HyBidXMLEx.h"
+#import "PNLiteVASTXMLUtil.h"
 
 @interface HyBidVASTWrapperTests : XCTestCase
 
@@ -24,6 +25,20 @@
 
 - (void)tearDown {
     self.parser = nil;
+}
+
+- (void)test_parser_vastArray_is_not_shared_between_instances {
+    XCTestExpectation *expectation = [self expectationWithDescription:@"Waiting for request completion."];
+    HyBidVASTParser *otherParser = [[HyBidVASTParser alloc] init];
+    NSData *vastData = [@"<VAST version=\"2.0\"></VAST>" dataUsingEncoding:NSUTF8StringEncoding];
+
+    [self.parser parseWithData:vastData completion:^(HyBidVASTModel *vastModel, HyBidVASTParserError *vastError) {
+        XCTAssertEqual(self.parser.vastArray.count, 1);
+        XCTAssertEqual(otherParser.vastArray.count, 0);
+        [expectation fulfill];
+    }];
+
+    [self waitForExpectationsWithTimeout:5 handler:nil];
 }
 
 - (void)test_wrapper_parser {
@@ -60,7 +75,7 @@
             for (int i = 0; i < [result count]; i++) {
                 HyBidVASTAd * ad;
                 if (result[i]) {
-                    ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i]];
+                    ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i] vastVersion:[[parser rootElement] attribute:@"version"]];
                 }
                 if (vast == vastArray[0]) {
                     XCTAssertNotNil([ad wrapper]);
@@ -107,6 +122,22 @@
     }
     
     return fileContents;
+}
+
+// The Pod fallback drops the Wrapper of a failed Ad from the document. libxml2 reads the matched nodes again when it
+// frees the XPath result, so a freed node left there crashes only under Guard Malloc
+// (TEST_RUNNER_DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib); without it this test only checks the result.
+- (void)test_removeXMLXPathNodes_podAdWrapper_isRemovedAndTheOtherAdKept {
+    NSString *vast = @"<VAST><Ad id=\"1\"><Wrapper><VASTAdTagURI>https://example.com/a</VASTAdTagURI></Wrapper></Ad><Ad id=\"2\"><InLine/></Ad></VAST>";
+    NSData *document = [vast dataUsingEncoding:NSUTF8StringEncoding];
+
+    for (int i = 0; i < 100; i++) {
+        NSData *result = removeXMLXPathNodes(document, @"/*/Ad[1]/Wrapper");
+        XCTAssertNotNil(result);
+        NSString *resultString = [[NSString alloc] initWithData:result encoding:NSUTF8StringEncoding];
+        XCTAssertFalse([resultString containsString:@"Wrapper"]);
+        XCTAssertTrue([resultString containsString:@"<Ad id=\"2\">"]);
+    }
 }
 
 @end

@@ -5,6 +5,7 @@
 //
 
 #import "HyBidSKOverlay.h"
+#import "HyBidSKOverlayPresentationObserver.h"
 #import "HyBidSKAdNetworkParameter.h"
 #import "UIApplication+PNLiteTopViewController.h"
 
@@ -19,6 +20,8 @@
 #define SKOVERLAY_AUTOCLOSE_MAXIMUM_VALUE 60
 #define SKOVERLAY_DELAY_MAXIMUM_VALUE 60
 #define SKOVERLAY_ENDCARDDELAY_MAXIMUM_VALUE 60
+// StoreKit answers a presentation in about 1 s; past this the creative gets its close button back anyway
+#define SKOVERLAY_PRESENTATION_IN_FLIGHT_MAXIMUM_SECONDS 2.0
 
 typedef enum : NSUInteger {
     HyBidSKOverlayWillStartPresentation,
@@ -29,6 +32,8 @@ typedef enum : NSUInteger {
 @interface HyBidSKOverlay() <SKOverlayDelegate, HyBidInterruptionDelegate>
 
 @property (nonatomic, strong) SKOverlay *overlay API_AVAILABLE(ios(14.0));
+// Set by the close. The overlay may be made later, when the AdAttributionKit setup answers, and must not be made then (VMI-1930)
+@property (nonatomic, assign) BOOL isDismissedEntirely;
 @property (nonatomic, assign) BOOL isOverlayShown;
 @property (nonatomic, assign) BOOL isSecondViewPrepared;
 @property (nonatomic, strong) HyBidAd *ad;
@@ -51,9 +56,12 @@ typedef enum : NSUInteger {
 @property (nonatomic, assign) BOOL endCardDelayPerformsDefaultBehaviour;
 @property (nonatomic, assign) NSInteger endCardDelayOffset;
 @property (nonatomic, strong) NSTimer *endCardDelayTimer;
+@property (nonatomic, strong) NSTimer *presentationInFlightTimer;
 @property (nonatomic, assign) NSInteger endCardDelayTimeRemaining;
 @property (nonatomic, assign) BOOL endCardDelayTimerCompleted;
 @property (nonatomic, assign) BOOL endCardReadyToShow;
+@property (nonatomic, assign) BOOL isEndCardPresentationAwaitingDismissal;
+@property (nonatomic, assign) BOOL isEndCardDismissalAwaitingPresentation;
 
 @property (nonatomic, assign) BOOL isRewarded;
 @property (nonatomic, assign) BOOL impressionEventFired;
@@ -63,6 +71,11 @@ typedef enum : NSUInteger {
 
 @property (nonatomic, assign) BOOL simulateSKOverlayDismissal;
 @property (nonatomic, assign) BOOL isSKOverlayPresentationStarted;
+// SKOverlay ignores a presentation made while its dismissal is still running, so adHasFocus waits for it to finish (VMI-1821)
+@property (nonatomic, assign) BOOL isDismissalInProgress;
+@property (nonatomic, assign) BOOL isPresentationAwaitingDismissal;
+// A dismissal asked for while a presentation still runs is done by StoreKit after it, so adHasFocus waits for that one too (VMI-1821)
+@property (nonatomic, assign) BOOL isDismissalRequestedDuringPresentation;
 @end
 
 @implementation HyBidSKOverlay
@@ -130,6 +143,10 @@ typedef enum : NSUInteger {
 }
 
 - (void)startSKOverlayAndDelaysWithConfiguration:(SKOverlayAppConfiguration *)configuration delegate:(id <SKOverlayDelegate>)delegate skAdNetworkModel:(HyBidSkAdNetworkModel *)skAdNetworkModel API_AVAILABLE(ios(14.0)){
+    if (self.isDismissedEntirely) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Not creating the SKOverlay: the ad closed before its setup finished."];
+        return;
+    }
     self.overlay = [[SKOverlay alloc] initWithConfiguration:configuration];
     self.overlay.delegate = delegate;
     [self determineAutoCloseOffsetAndBehaviour:skAdNetworkModel];
@@ -249,41 +266,36 @@ typedef enum : NSUInteger {
 
 - (void)checkSKOverlayAvailabilityAndPresent {
     if (@available(iOS 14.0, *)) {
-        if (self.overlay) {
-            if (!self.isOverlayShown) {
-                if(self.delayTimerNeeded) {
-                    if(self.delayTimerCompleted || self.delayPerformsDefaultBehaviour) {
-                        if (self.simulateSKOverlayDismissal) {
-                            [self simulateSKOverlayMethod: HyBidSKOverlayWillStartPresentation];
-                            [self simulateSKOverlayMethod: HyBidSKOverlayDidFinishPresentation];
-                        } else {
-                            if (!self.isSKOverlayPresentationStarted) {
-                                UIViewController * topViewController = [self getTopViewControllerRemovingStoreKitView:YES];
-                                [self.overlay presentInScene:topViewController.view.window.windowScene];
-                                self.isSKOverlayPresentationStarted = YES;
-                            }
-                        }
+        if (self.overlay && !self.isOverlayShown && !self.isEndCardPresentationAwaitingDismissal && !self.isEndCardDismissalAwaitingPresentation) {
+            if(self.delayTimerNeeded) {
+                if(self.delayTimerCompleted || self.delayPerformsDefaultBehaviour) {
+                    if (self.simulateSKOverlayDismissal) {
+                        [self simulateSKOverlayMethod: HyBidSKOverlayWillStartPresentation];
+                        [self simulateSKOverlayMethod: HyBidSKOverlayDidFinishPresentation];
                     } else {
-                        [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_Delay]
-                                                    withTimerState:HyBidTimerState_Start
-                                                      forTimerType:HyBidSKOverlayTimerType_Delay];
+                        if (!self.isSKOverlayPresentationStarted) {
+                            [self presentOverlayInTopScene];
+                        }
                     }
+                } else {
+                    [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_Delay]
+                                                withTimerState:HyBidTimerState_Start
+                                                  forTimerType:HyBidSKOverlayTimerType_Delay];
                 }
-                
-                if(self.endCardReadyToShow) {
-                    if(self.endCardDelayTimerCompleted || self.endCardDelayPerformsDefaultBehaviour) {
-                        if (self.simulateSKOverlayDismissal) {
-                            [self simulateSKOverlayMethod: HyBidSKOverlayWillStartPresentation];
-                            [self simulateSKOverlayMethod: HyBidSKOverlayDidFinishPresentation];
-                        } else {
-                            UIViewController * topViewController = [self getTopViewControllerRemovingStoreKitView:YES];
-                            [self.overlay presentInScene:topViewController.view.window.windowScene];
-                        }
+            }
+            
+            if(self.endCardReadyToShow) {
+                if(self.endCardDelayTimerCompleted || self.endCardDelayPerformsDefaultBehaviour) {
+                    if (self.simulateSKOverlayDismissal) {
+                        [self simulateSKOverlayMethod: HyBidSKOverlayWillStartPresentation];
+                        [self simulateSKOverlayMethod: HyBidSKOverlayDidFinishPresentation];
                     } else {
-                        [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_EndCardDelay]
-                                                    withTimerState:HyBidTimerState_Start
-                                                      forTimerType:HyBidSKOverlayTimerType_EndCardDelay];
+                        [self presentOverlayInTopScene];
                     }
+                } else {
+                    [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_EndCardDelay]
+                                                withTimerState:HyBidTimerState_Start
+                                                  forTimerType:HyBidSKOverlayTimerType_EndCardDelay];
                 }
             }
         }
@@ -318,12 +330,22 @@ typedef enum : NSUInteger {
 
 - (void)checkSKOverlayAvailabilityAndDismiss:(BOOL)isSKOverlayDismissedEntirely causedByAutoCloseTimerCompletion:(BOOL)autoCloseTimerCompleted {
     if (@available(iOS 14.0, *)) {
+        if (isSKOverlayDismissedEntirely) {
+            self.isDismissedEntirely = YES;
+            // No overlay yet: its setup has not answered, so only the focus events must be let go here
+            if (!self.overlay) {
+                [self removeObservers];
+            }
+        }
         if (self.overlay) {
             if (self.simulateSKOverlayDismissal) {
                 [self simulateSKOverlayMethod: HyBidSKOverlayWillStartDismissal];
             } else {
                 UIViewController * topViewController = [self getTopViewControllerRemovingStoreKitView:NO];
                 [SKOverlay dismissOverlayInScene:topViewController.view.window.windowScene];
+                if (self.isSKOverlayPresentationStarted) {
+                    self.isDismissalRequestedDuringPresentation = YES;
+                }
             }
             if (isSKOverlayDismissedEntirely) {
                 self.overlay = nil;
@@ -343,6 +365,8 @@ typedef enum : NSUInteger {
                     self.endCardDelayTimer = nil;
                     self.endCardReadyToShow = NO;
                 }
+                self.isEndCardPresentationAwaitingDismissal = NO;
+                self.isEndCardDismissalAwaitingPresentation = NO;
             } else {
                 if(self.delayTimerNeeded) {
                     if((self.delayTimer && [self.delayTimer isValid]) && (!self.delayTimerCompleted || !self.delayPerformsDefaultBehaviour)) {
@@ -585,9 +609,53 @@ typedef enum : NSUInteger {
     }
 }
 
+- (void)presentOverlayInTopScene API_AVAILABLE(ios(14.0)) {
+    UIViewController * topViewController = [self getTopViewControllerRemovingStoreKitView:YES];
+    UIWindowScene *scene = topViewController.view.window.windowScene;
+    // StoreKit shows nothing without a scene, so it is not asked then
+    if (scene) {
+        [self.overlay presentInScene:scene];
+    }
+    // So a StoreKit request made while it runs knows StoreKit dismisses the overlay after it (VMI-1821)
+    self.isSKOverlayPresentationStarted = YES;
+    // Nothing is in flight without a scene
+    if (scene) {
+        [self startPresentationInFlight];
+    }
+}
+
+- (void)startPresentationInFlight {
+    [self notifyPresentationInFlight:YES];
+    [self.presentationInFlightTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.presentationInFlightTimer = [NSTimer scheduledTimerWithTimeInterval:SKOVERLAY_PRESENTATION_IN_FLIGHT_MAXIMUM_SECONDS repeats:NO block:^(NSTimer *timer) {
+        [weakSelf endPresentationInFlight];
+    }];
+}
+
+- (void)endPresentationInFlight {
+    // A simulated presentation, a late StoreKit answer after the cap or a failure after the finish has nothing in flight,
+    // and telling the creative would give back an X and countdown state saved at an older presentation
+    if (!self.presentationInFlightTimer) { return; }
+    [self.presentationInFlightTimer invalidate];
+    self.presentationInFlightTimer = nil;
+    [self notifyPresentationInFlight:NO];
+}
+
+- (void)notifyPresentationInFlight:(BOOL)isInFlight {
+    if ([self.delegate respondsToSelector:@selector(skOverlayPresentationInFlightDidChange:)]) {
+        [(id<HyBidSKOverlayPresentationObserver>)self.delegate skOverlayPresentationInFlightDidChange:isInFlight];
+    }
+}
+
 #pragma mark SKOverlayDelegate
 
 - (void)storeOverlay:(SKOverlay *)overlay willStartPresentation:(SKOverlayTransitionContext *)transitionContext  API_AVAILABLE(ios(14.0)){
+    BOOL isCurrentOverlay = [overlay isEqual:self.overlay];
+    // A new presentation means an earlier dismissal is over, even if StoreKit never sent its didFinishDismissal
+    if (isCurrentOverlay) {
+        self.isDismissalInProgress = NO;
+    }
     if (!self.isSecondViewPrepared) {
         if(!self.autoCloseTimerCompleted && !self.autoClosePerformsDefaultBehaviour) {
             self.autoCloseTimerNeeded = YES;
@@ -595,11 +663,12 @@ typedef enum : NSUInteger {
                                         withTimerState:HyBidTimerState_Start
                                           forTimerType:HyBidSKOverlayTimerType_AutoClose];
         }
-        if ([overlay isEqual:self.overlay]) {
+        if (isCurrentOverlay) {
             self.isOverlayShown = YES;
         }
         
-        if (self.delegate && [self.delegate respondsToSelector:@selector(skOverlayDidShowOnCreative:)]){
+        // StoreKit cannot cancel a presentation it accepted, so it can start after the ad closed and dropped the overlay
+        if (isCurrentOverlay && self.delegate && [self.delegate respondsToSelector:@selector(skOverlayDidShowOnCreative:)]){
             [self.delegate skOverlayDidShowOnCreative:!self.hasBeenPresented];
             self.hasBeenPresented = YES;
         }
@@ -607,8 +676,18 @@ typedef enum : NSUInteger {
 }
 
 - (void)storeOverlay:(SKOverlay *)overlay didFinishPresentation:(SKOverlayTransitionContext *)transitionContext  API_AVAILABLE(ios(14.0)){
-    HyBidInterruptionHandler.shared.overlappingElementDelegate = self;
+    // A present that finishes after the ad closed must not take the focus events of the next ad (VMI-1930)
+    if (self.overlay) {
+        HyBidInterruptionHandler.shared.overlappingElementDelegate = self;
+    }
     self.isSKOverlayPresentationStarted = NO;
+    [self endPresentationInFlight];
+    
+    // Before the autoclose below starts, as the end card presentation gets its own autoclose
+    if (self.isEndCardDismissalAwaitingPresentation) {
+        self.isEndCardDismissalAwaitingPresentation = NO;
+        [self endPresentationOnPreviousSurface];
+    }
     
     if(self.autoCloseTimerNeeded && !self.autoCloseTimerCompleted && !self.autoClosePerformsDefaultBehaviour) {
         [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_AutoClose]
@@ -645,6 +724,12 @@ typedef enum : NSUInteger {
 }
 
 - (void)storeOverlay:(SKOverlay *)overlay willStartDismissal:(SKOverlayTransitionContext *)transitionContext  API_AVAILABLE(ios(14.0)){
+    [self overlay:overlay willStartDismissalSimulated:NO];
+}
+
+// A simulated dismissal never finishes, so only a real one makes adHasFocus wait. The simulated callback runs
+// on the main queue after simulateSKOverlayDismissal may have been reset, so it says so itself (VMI-1821)
+- (void)overlay:(SKOverlay *)overlay willStartDismissalSimulated:(BOOL)isSimulated API_AVAILABLE(ios(14.0)){
     if(!self.autoCloseTimerCompleted && !self.autoClosePerformsDefaultBehaviour) {
         [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_AutoClose]
                                     withTimerState:HyBidTimerState_Pause
@@ -652,16 +737,27 @@ typedef enum : NSUInteger {
     }
     if ([overlay isEqual:self.overlay]) {
         self.isOverlayShown = NO;
+        if (!isSimulated) {
+            self.isDismissalInProgress = YES;
+            self.isDismissalRequestedDuringPresentation = NO;
+        }
     }
 }
 
 - (void)storeOverlay:(SKOverlay *)overlay didFinishDismissal:(SKOverlayTransitionContext *)transitionContext  API_AVAILABLE(ios(14.0)){
     if ([overlay isEqual:self.overlay]) {
         self.isOverlayShown = NO;
+        self.isDismissalInProgress = NO;
+        if (self.isEndCardPresentationAwaitingDismissal || self.isPresentationAwaitingDismissal) {
+            self.isEndCardPresentationAwaitingDismissal = NO;
+            self.isPresentationAwaitingDismissal = NO;
+            [self presentWithAd:self.ad];
+        }
     }
 }
 - (void)storeOverlay:(SKOverlay *)overlay didFailToLoadWithError:(NSError *)error  API_AVAILABLE(ios(14.0)){
     self.isSKOverlayPresentationStarted = NO;
+    [self endPresentationInFlight];
     [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:HyBidReportingEventType.SKOVERLAY_IMPRESSION_ERROR
                                                                 ad:self.ad
                                                            onTopOf:self.onTopOf
@@ -670,6 +766,11 @@ typedef enum : NSUInteger {
     
     if ([overlay isEqual:self.overlay]) {
         self.isOverlayShown = NO;
+        self.isEndCardPresentationAwaitingDismissal = NO;
+        self.isEndCardDismissalAwaitingPresentation = NO;
+        self.isDismissalInProgress = NO;
+        self.isDismissalRequestedDuringPresentation = NO;
+        self.isPresentationAwaitingDismissal = NO;
     }
 }
 
@@ -694,7 +795,7 @@ typedef enum : NSUInteger {
                     [strongSelf storeOverlay:overlay didFinishPresentation:context];
                     break;
                 case HyBidSKOverlayWillStartDismissal:
-                    [strongSelf storeOverlay:overlay willStartDismissal:context];
+                    [strongSelf overlay:overlay willStartDismissalSimulated:YES];
                     break;
             }
         });
@@ -704,39 +805,105 @@ typedef enum : NSUInteger {
 #pragma mark HyBidSKOverlayDelegate
 
 - (void)changeDelegateFor:(NSObject <HyBidSKOverlayDelegate> *)delegate {
+    // The creative that hands over (the video, for its end card) must not keep its X hidden or its close held
+    BOOL isPresentationInFlight = self.presentationInFlightTimer != nil;
+    if (isPresentationInFlight) {
+        [self notifyPresentationInFlight:NO];
+    }
     self.delegate = delegate;
+    if (isPresentationInFlight) {
+        [self notifyPresentationInFlight:YES];
+    }
 }
 
 #pragma mark HyBidInterruptionDelegate
 
 - (void)adHasFocus {
+    if (self.isDismissalInProgress || self.isDismissalRequestedDuringPresentation) {
+        self.isPresentationAwaitingDismissal = YES;
+        self.simulateSKOverlayDismissal = NO;
+        return;
+    }
     [self presentWithAd:self.ad];
     self.simulateSKOverlayDismissal = NO;
 }
 
 - (void)adHasNoFocus {
+    // The overlay is dismissed below and adHasFocus presents it again, so a pending end card presentation must not block that
+    self.isEndCardPresentationAwaitingDismissal = NO;
+    self.isEndCardDismissalAwaitingPresentation = NO;
+    self.isPresentationAwaitingDismissal = NO;
     if (![HyBidInterruptionHandler.shared hasOnlyAppLifeCycleInterruption]){
         self.isSecondViewPrepared = YES;
-    } else {
+    } else if (!self.isSecondViewPrepared) {
+        // The overlay goes to the background with the app, so its dismissal and the presentation on return are only simulated.
+        // One that an earlier interruption already dismissed for real isn't on screen, so it is presented for real on return (VMI-1821)
         self.simulateSKOverlayDismissal = YES;
     }
     [self dismissEntirely:NO withAd:self.ad causedByAutoCloseTimerCompletion:NO];
 }
 
 - (void)endCardWillShow {
+    [self endCardWillShowOnTopOf:HyBidOnTopOfTypeCOMPANION_AD];
+}
+
+- (void)customEndCardWillShow {
+    [self endCardWillShowOnTopOf:HyBidOnTopOfTypeCUSTOM_ENDCARD];
+}
+
+- (void)endCardWillShowOnTopOf:(HyBidOnTopOfType)onTopOf {
+    // A second end card (companion skipped or failed to load, then the custom end card) keeps the overlay
+    // and endcarddelay of the first one, so only the switch from the creative gets a new presentation
+    BOOL isAlreadyOnEndCard = self.onTopOf == HyBidOnTopOfTypeCOMPANION_AD || self.onTopOf == HyBidOnTopOfTypeCUSTOM_ENDCARD;
     self.endCardReadyToShow = YES;
-    self.onTopOf = HyBidOnTopOfTypeCOMPANION_AD;
+    self.onTopOf = onTopOf;
+    if (!isAlreadyOnEndCard) {
+        [self endPresentationOnPreviousSurface];
+    }
     [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_EndCardDelay]
                                 withTimerState:HyBidTimerState_Start
                                   forTimerType:HyBidSKOverlayTimerType_EndCardDelay];
 }
 
-- (void)customEndCardWillShow {
-    self.endCardReadyToShow = YES;
-    self.onTopOf = HyBidOnTopOfTypeCUSTOM_ENDCARD;
-    [self updateTimerStateWithRemainingSeconds:[self getRemainingTimeForTimerType:HyBidSKOverlayTimerType_EndCardDelay]
-                                withTimerState:HyBidTimerState_Start
-                                  forTimerType:HyBidSKOverlayTimerType_EndCardDelay];
+// The end card is a new surface, so only endcarddelay decides when the overlay presents on it (VMI-1744):
+// a pending creative delay must not present it early, and an overlay still on screen from the creative
+// is dismissed, so the end card gets its own presentation once the dismissal has finished and
+// endcarddelay has elapsed.
+- (void)endPresentationOnPreviousSurface {
+    if (@available(iOS 14.0, *)) {
+        if (!self.overlay) { return; }
+
+        [self.delayTimer invalidate];
+        self.delayTimer = nil;
+        self.delayTimerNeeded = NO;
+
+        if (!self.isOverlayShown) {
+            // The creative presentation is already on its way, so dismiss it once it has finished
+            self.isEndCardDismissalAwaitingPresentation = self.isSKOverlayPresentationStarted;
+            return;
+        }
+
+        UIWindowScene *windowScene = self.simulateSKOverlayDismissal ? nil : [self getTopViewControllerRemovingStoreKitView:NO].view.window.windowScene;
+        // Without a window scene the overlay can't be dismissed, so it stays on screen with the autoclose it has
+        if (!windowScene && !self.simulateSKOverlayDismissal) { return; }
+
+        // Autoclose applies to every presentation, so the end card one starts from the full offset
+        if (!self.autoClosePerformsDefaultBehaviour) {
+            [self.autoCloseTimer invalidate];
+            self.autoCloseTimer = nil;
+            self.autoCloseTimerNeeded = NO;
+            self.autoCloseTimerCompleted = NO;
+            self.autoCloseTimeRemaining = self.autoCloseOffset;
+        }
+
+        if (windowScene) {
+            self.isEndCardPresentationAwaitingDismissal = YES;
+            [SKOverlay dismissOverlayInScene:windowScene];
+        } else {
+            // A simulated dismissal never finishes, so endcarddelay presents on the end card directly
+            self.isOverlayShown = NO;
+        }
+    }
 }
 
 - (void)productViewControllerDidFinish {

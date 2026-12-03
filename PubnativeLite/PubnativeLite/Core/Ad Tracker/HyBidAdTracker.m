@@ -201,11 +201,11 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
 }
 
 - (void)trackSKOverlayAutomaticClickWithAdFormat:(NSString *)adFormat {
+    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK adFormat:adFormat];
     if (self.automaticClickTracked) {
         return;
     }
     [self trackURLs:self.clickURLs withTrackingType:PNLiteAdTrackerClick];
-    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CLICK adFormat:adFormat];
     self.automaticClickTracked = YES;
 }
 
@@ -216,11 +216,11 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         self.clickBeaconsTracked = YES;
     }
 
+    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_DEFAULT_ENDCARD_CLICK adFormat:adFormat];
     if (self.automaticClickTracked) {
         return;
     }
     [self trackURLs:self.clickURLs withTrackingType:PNLiteAdTrackerClick];
-    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_DEFAULT_ENDCARD_CLICK adFormat:adFormat];
     self.automaticClickTracked = YES;
 }
 
@@ -231,6 +231,7 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         self.clickBeaconsTracked = YES;
     }
 
+    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CUSTOM_ENDCARD_CLICK adFormat:adFormat];
     if (self.automaticCustomEndCardClickTracked && self.automaticClickTracked) {
         return;
     }
@@ -242,15 +243,14 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         [self trackURLs:self.customEndcardClickURLs withTrackingType:HyBidReportingEventType.CUSTOM_ENDCARD_CLICK];
         self.automaticCustomEndCardClickTracked = YES;
     }
-    [self reportSKOverlayAutomaticClickEventOnce:HyBidReportingEventType.SKOVERLAY_AUTOMATIC_CUSTOM_ENDCARD_CLICK adFormat:adFormat];
 }
 
 - (void)trackStorekitAutomaticClickWithAdFormat:(NSString *)adFormat {
+    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_CLICK adFormat:adFormat];
     if (self.automaticClickTracked) {
         return;
     }
     [self trackURLs:self.clickURLs withTrackingType:PNLiteAdTrackerClick];
-    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_CLICK adFormat:adFormat];
     self.automaticClickTracked = YES;
 }
 
@@ -261,6 +261,7 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         self.clickBeaconsTracked = YES;
     }
 
+    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_DEFAULT_ENDCARD_CLICK adFormat:adFormat];
     if (self.automaticDefaultEndCardClickTracked) {
         return;
     }
@@ -268,7 +269,6 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         [self trackURLs:self.clickURLs withTrackingType:PNLiteAdTrackerClick];
     }
     self.automaticClickTracked = YES;
-    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_DEFAULT_ENDCARD_CLICK adFormat:adFormat];
     self.automaticDefaultEndCardClickTracked = YES;
 }
 
@@ -278,7 +278,8 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
                                                                     ad:self.ad];
         self.clickBeaconsTracked = YES;
     }
-    
+
+    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_CUSTOM_ENDCARD_CLICK adFormat:adFormat];
     if (self.automaticCustomEndCardClickTracked && self.automaticClickTracked) {
         return;
     }
@@ -290,13 +291,14 @@ NSString *const PNLiteAdCustomCTAEndCardClick = @"custom_cta_endcard_click";
         [self trackURLs:self.customEndcardClickURLs withTrackingType:HyBidReportingEventType.CUSTOM_ENDCARD_CLICK];
         self.automaticCustomEndCardClickTracked = YES;
     }
-    [self reportStorekitAutomaticClickEventOnce:HyBidReportingEventType.STOREKIT_AUTOMATIC_CUSTOM_ENDCARD_CLICK adFormat:adFormat];
 }
 
 // VMI-1712: one ad view reports at most one automatic click SDK event per mechanism (SKOverlay,
 // AutoStoreKit), whichever surface (video, default end card, custom end card) presents first.
 // Only the reporting event is latched here; the click URLs and the ad-server funnel beacons
 // above keep their own per-list latches (VMI-1735).
+// The track methods above report before their click URL guards: those latches are shared by
+// both mechanisms, so whichever mechanism comes first must not swallow the other's event (VMI-1796).
 - (void)reportSKOverlayAutomaticClickEventOnce:(NSString *)eventType adFormat:(NSString *)adFormat {
     if (self.skOverlayAutomaticClickEventReported) { return; }
     self.skOverlayAutomaticClickEventReported = [self reportAutomaticClickEvent:eventType adFormat:adFormat];

@@ -105,7 +105,7 @@ public class HyBidReportingManager: NSObject {
                 }
                 
                 switch UInt32(assetGroupId) {
-                case VAST_MRECT, VAST_REWARDED, VAST_INTERSTITIAL:
+                case VAST_MRECT, VAST_INTERSTITIAL:
                     commonProperties[Common.AD_TYPE] = "VAST"
                     if let vastString = ad?.vast {
                         commonProperties[Common.CREATIVE] = vastString

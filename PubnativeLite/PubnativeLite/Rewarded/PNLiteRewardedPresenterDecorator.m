@@ -158,15 +158,27 @@
 }
 
 - (void)rewardedPresenterDidDismiss:(HyBidRewardedPresenter *)rewardedPresenter {
+    [self handleDismissOf:rewardedPresenter withReward:YES];
+}
+
+- (void)rewardedPresenterDidDismissWithoutReward:(HyBidRewardedPresenter *)rewardedPresenter {
+    [self handleDismissOf:rewardedPresenter withReward:NO];
+}
+
+- (void)handleDismissOf:(HyBidRewardedPresenter *)rewardedPresenter withReward:(BOOL)withReward {
     if (self.rewardedPresenterDelegate && [self.rewardedPresenterDelegate respondsToSelector:@selector(rewardedPresenterDidDismiss:)]) {
         if ([HyBidSDKConfig sharedConfig].reporting) {
             HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.REWARDED_CLOSED adFormat:HyBidReportingAdFormat.REWARDED properties:nil];
             [[HyBid reportingManager] reportEventFor:reportingEvent];
         }
-        [self.rewardedPresenterDelegate rewardedPresenterDidDismiss:rewardedPresenter];
+        if (!withReward && [self.rewardedPresenterDelegate respondsToSelector:@selector(rewardedPresenterDidDismissWithoutReward:)]) {
+            [(id<HyBidRewardedPresenterInternalDelegate>)self.rewardedPresenterDelegate rewardedPresenterDidDismissWithoutReward:rewardedPresenter];
+        } else {
+            [self.rewardedPresenterDelegate rewardedPresenterDidDismiss:rewardedPresenter];
+        }
         [self.skOverlay dismissEntirely:YES withAd:rewardedPresenter.ad causedByAutoCloseTimerCompletion:NO];
     }
-    
+
     if (self.customCTA) {
         [self.customCTA removeCustomCTA];
     }

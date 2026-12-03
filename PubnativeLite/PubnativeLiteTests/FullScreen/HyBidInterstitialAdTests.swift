@@ -103,6 +103,25 @@ final class HyBidInterstitialAdTests: XCTestCase {
         interstitial.show()
     }
 
+    // VMI-1785: bidding ads have no zone; both show overloads must still count the impression.
+    func testShow_withoutZone_countsImpressionUnderBiddingKey() {
+        let manager = HyBidSessionManager.sharedInstance
+        let originalCounter = manager.impressionCounter
+        defer {
+            manager.impressionCounter = originalCounter
+            UserDefaults.standard.removeObject(forKey: Common.LAST_SESSION_TIMESTAMP)
+            UserDefaults.standard.removeObject(forKey: Common.SESSION_DURATION)
+        }
+        manager.impressionCounter = [:]
+        let interstitial = HyBidInterstitialAd(zoneID: nil, andWith: delegate)
+        interstitial.setValue(true, forKey: "isReady")
+
+        interstitial.show()
+        interstitial.show(from: UIViewController())
+
+        XCTAssertEqual(manager.impressionDepth(zoneID: nil), 2)
+    }
+
     // MARK: - Ad session data in request(didLoadWithAd:) and signalDataDidFinish(with:)
 
     func testRequest_didLoadWithAd_setsAdSessionData() {
@@ -334,5 +353,38 @@ final class HyBidInterstitialAdTests: XCTestCase {
         let ad = adWithRemoteConfigs(["pc_html_skip_offset": "45"], bundleID: "123456")
         interstitial.determineHtmlSkipOffSetFor(ad)
         XCTAssertEqual(interstitial.htmlSkipOffset?.offset?.intValue, 45)
+    }
+
+    // MARK: - VMI-1994: a show refused over a VAST ad on screen
+
+    // The ad loaded fine and stays ready, so the refusal is a render error, not a load failure: no load_fail event.
+    func testPresenterRefusesShowOverAVASTAd_reportsRenderErrorNotLoadFail_andTellsThePublisher() {
+        let reportingWasEnabled = HyBidSDKConfig.sharedConfig.reporting
+        defer { HyBidSDKConfig.sharedConfig.reporting = reportingWasEnabled }
+        HyBidSDKConfig.sharedConfig.reporting = true
+        HyBid.reportingManager().clearEvents()
+        let refusal: NSError = .hyBidRenderingInterstitial()
+
+        interstitial.interstitialPresenter(HyBidInterstitialPresenter(), didFailWithError: refusal)
+
+        XCTAssertEqual((delegate.didFailWithError as NSError?)?.code, refusal.code)
+        // Events go through a serial queue after the clear above, so once this one is there, earlier tests' are gone.
+        func isThisRefusal(_ event: HyBidReportingEvent) -> Bool {
+            event.eventType == EventType.RENDER_ERROR && event.properties?[Common.ERROR_CODE] as? String == String(refusal.code)
+        }
+        let reported = expectation(description: "render_error reported")
+        // Stops when the test ends, so a poll that never finds the event doesn't keep running into later tests.
+        var polling = true
+        defer { polling = false }
+        func poll() {
+            guard polling else { return }
+            if HyBid.reportingManager().events.contains(where: isThisRefusal) { return reported.fulfill() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01, execute: poll)
+        }
+        poll()
+        wait(for: [reported], timeout: 2)
+        let events = HyBid.reportingManager().events
+        XCTAssertFalse(events.contains(where: { $0.eventType == EventType.LOAD_FAIL }))
+        XCTAssertEqual(events.filter(isThisRefusal).count, 1)
     }
 }

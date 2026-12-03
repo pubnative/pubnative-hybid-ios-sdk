@@ -29,11 +29,11 @@
 }
 
 - (NSString *)networkSDKVersion {
-    return @"3.9.3";
+    return @"3.10.0";
 }
 
 - (NSString *)adapterVersion {
-    return @"3.9.3.0";
+    return @"3.10.0.0";
 }
 
 @end

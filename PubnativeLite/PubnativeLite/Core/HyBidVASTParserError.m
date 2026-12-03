@@ -9,15 +9,15 @@
 @implementation HyBidVASTParserError
 
 + (instancetype)initWithError:(NSError *)error errorTagURLs:(HyBidVASTErrorTagURLs)errorTagURLs {
-    return [[HyBidVASTParserError alloc] initWithError:error errorTagURLs:errorTagURLs];
+    return [[self alloc] initWithError:error errorTagURLs:errorTagURLs];
 }
 
 + (instancetype)initWithParserErrorType:(HyBidVASTParserErrorType)parserErrorType {
-    return [[HyBidVASTParserError alloc] initWithParserErrorType:parserErrorType];
+    return [[self alloc] initWithParserErrorType:parserErrorType];
 }
 
 + (instancetype)initWithParserErrorType:(HyBidVASTParserErrorType)parserErrorType errorTagURLs:(HyBidVASTErrorTagURLs)errorTagURLs {
-    return [[HyBidVASTParserError alloc] initWithParserErrorType:parserErrorType errorTagURLs:errorTagURLs];
+    return [[self alloc] initWithParserErrorType:parserErrorType errorTagURLs:errorTagURLs];
 }
 
 - (instancetype)initWithError:(NSError *)error {
@@ -61,7 +61,13 @@
         case 7: // HyBidVASTParserError_BothAdAndErrorPresentInRootResponse
             parseError = [NSError hyBidVASTBothAdAndErrorPresentInRootResponse];
             break;
-        case 8: // HyBidVASTParserError_NoAdResponse:
+        case HyBidVASTParserError_NoAdResponse:
+            // A no-fill, the same code a VAST without an Ad gets on the ad request, so mediation reads it as no fill.
+            parseError = [NSError hyBidNullAd];
+            break;
+        case HyBidVASTParserError_WrapperRequestFailed:
+        case HyBidVASTParserError_WrapperTimeout:
+            // The Wrapper's target gave no VAST, the publisher sees it like any other no-ad response.
             parseError = [NSError hyBidVASTNoAdResponse];
             break;
     }
@@ -81,6 +87,19 @@
         self.errorTagURLs = errorTagURLs;
     }
     return self;
+}
+
+- (HyBidVASTErrorCode)vastErrorCode {
+    switch (self.parserErrorType) {
+        case HyBidVASTParserError_XMLParse: return HyBidVASTErrorCodeXMLParse;
+        case HyBidVASTParserError_SchemaValidation: return HyBidVASTErrorCodeSchemaValidation;
+        case HyBidVASTParserError_BothAdAndErrorPresentInRootResponse: return HyBidVASTErrorCodeSchemaValidation;
+        case HyBidVASTParserError_TooManyWrappers: return HyBidVASTErrorCodeWrapperLimitReached;
+        case HyBidVASTParserError_NoAdResponse: return HyBidVASTErrorCodeNoAdsAfterWrapper;
+        case HyBidVASTParserError_WrapperRequestFailed: return HyBidVASTErrorCodeWrapperGeneral;
+        case HyBidVASTParserError_WrapperTimeout: return HyBidVASTErrorCodeWrapperTimeout;
+        default: return HyBidVASTErrorCodeUndefined;
+    }
 }
 
 @end

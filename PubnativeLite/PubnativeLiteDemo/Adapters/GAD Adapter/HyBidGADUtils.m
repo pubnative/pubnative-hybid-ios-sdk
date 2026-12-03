@@ -50,20 +50,20 @@ NSString *const HyBidGADAdapterKeyAppToken = @"pn_app_token";
     return result;
 }
 
-// v: 3.9.3
+// v: 3.10.0
 + (GADVersionNumber)adSDKVersion {
     GADVersionNumber version = {0};
     version.majorVersion = 3;
-    version.minorVersion = 9;
-    version.patchVersion = 3;
+    version.minorVersion = 10;
+    version.patchVersion = 0;
     return version;
 }
 
 + (GADVersionNumber)adapterVersion {
     GADVersionNumber version = {0};
     version.majorVersion = 3;
-    version.minorVersion = 9;
-    version.patchVersion = 3;
+    version.minorVersion = 10;
+    version.patchVersion = 0;
     return version;
 }
 

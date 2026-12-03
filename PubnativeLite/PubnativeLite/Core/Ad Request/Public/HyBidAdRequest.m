@@ -10,7 +10,6 @@
 #import "PNLiteAdRequestModel.h"
 #import "PNLiteResponseModel.h"
 #import "PNLiteOpenRTBResponseModel.h"
-#import "HyBidXMLEx.h"
 #import "HyBidAdModel.h"
 #import "HyBidAdCache.h"
 #import "PNLiteRequestInspector.h"
@@ -28,6 +27,7 @@
 #import "HyBidVASTEventProcessor.h"
 #import "HyBidVASTParserError.h"
 #import "HyBidStringUtils.h"
+#import "HyBidAd+Internal.h"
 
 #if __has_include(<HyBid/HyBid-Swift.h>)
     #import <UIKit/UIKit.h>
@@ -342,7 +342,7 @@ NSInteger const PNLiteResponseStatusOK = 200;
         [HyBidMarkupUtils isVastXml:adContent completion:^(BOOL isVAST, HyBidVASTParserError* error) {
             if (error) {
                 [self invokeDidFail:error];
-                [self.vastEventProcessor sendVASTUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                [self.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
                 return;
             }
             
@@ -361,13 +361,12 @@ NSInteger const PNLiteResponseStatusOK = 200;
                     adContent = vastModel.vastString;
                     if (!vastModel) {
                         [self invokeDidFail:error];
-                        [self.vastEventProcessor sendVASTUrls: error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                        [self.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
                     } else {
                         if ([HyBidSDKConfig sharedConfig].reporting) {
                             [self.cacheReportingProperties setObject:[NSString stringWithFormat:@"%f", [self elapsedTimeSince:self.initialCacheTimestamp]] forKey:HyBidReportingCommon.CACHE_TIME];
                         }
                         NSInteger assetGroupID = (self.placement == HyBidDemoAppPlacementMRect) ? 4 : 15;
-                        NSString *zoneID = @"4";
                         NSInteger type = kHyBidAdTypeVideo;
                         if (self.openRTBAdType == HyBidOpenRTBAdVideo &&
                             self.zoneID != nil &&
@@ -378,7 +377,6 @@ NSInteger const PNLiteResponseStatusOK = 200;
                         }
                         HyBidVideoAdCacheItem *videoAdCacheItem = [[HyBidVideoAdCacheItem alloc] init];
                         videoAdCacheItem.vastModel = vastModel;
-                        [[HyBidVideoAdCache sharedInstance] putVideoAdCacheItemToCache:videoAdCacheItem withZoneID:zoneID];
                         
                         HyBidAd *ad;
                         if (self.isUsingOpenRTB) {
@@ -387,6 +385,8 @@ NSInteger const PNLiteResponseStatusOK = 200;
                             ad = [[HyBidAd alloc] initWithAssetGroup:assetGroupID withAdContent:adContent withAdType:type];
                         }
                         ad.isUsingOpenRTB = self.isUsingOpenRTB;
+                        // adContent is only the inline document, so the player needs the parsed model for the wrapper trackers.
+                        ad.videoAdCacheItem = videoAdCacheItem;
                         
                         [self fetchEndCardsFromVastAd:vastModel.vastArray completion:^(NSArray<HyBidEndCard *> *endCards) {
                             if ([ad.endcardEnabled boolValue] || (ad.endcardEnabled == nil && HyBidConstants.showEndCard)) {
@@ -445,7 +445,7 @@ NSInteger const PNLiteResponseStatusOK = 200;
     [HyBidMarkupUtils isVastXml:adReponse completion:^(BOOL isVAST, HyBidVASTParserError* error) {
         if (error) {
             [self invokeDidFail:error];
-            [self.vastEventProcessor sendVASTUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL];
+            [self.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
             return;
         }
 
@@ -571,7 +571,7 @@ NSInteger const PNLiteResponseStatusOK = 200;
         [videoAdProcessor processVASTString:vast completion:^(HyBidVASTModel *vastModel, HyBidVASTParserError *error) {
             if (!vastModel) {
                 [self invokeDidFail:error];
-                [self.vastEventProcessor sendVASTUrls: error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                [self.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
             } else {
                 if ([HyBidSDKConfig sharedConfig].reporting) {
                     [self.cacheReportingProperties setObject:[NSString stringWithFormat:@"%f", [self elapsedTimeSince:self.initialCacheTimestamp]] forKey:HyBidReportingCommon.CACHE_TIME];
@@ -637,20 +637,13 @@ NSInteger const PNLiteResponseStatusOK = 200;
     NSOrderedSet *vastSet = [[NSOrderedSet alloc] initWithArray:vastModel];
     NSArray *vastArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
     NSMutableArray<HyBidVASTCreative *> *creatives = [NSMutableArray array];
-    // Keep strong references to all parser instances so their XML trees remain valid while processing creatives
-    NSMutableArray *parsers = [NSMutableArray array];
     for (NSData *vast in vastArray) {
-        NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-        HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-        [parsers addObject:parser];
-        NSArray *result = [[parser rootElement] query:@"Ad"];
-        for (id element in result) {
-            HyBidVASTAd *ad = [[HyBidVASTAd alloc] initWithXMLElement:element];
-            if (ad.wrapper) {
-                [creatives addObjectsFromArray:[ad.wrapper creatives]];
-            } else if (ad.inLine) {
-                [creatives addObjectsFromArray:[ad.inLine creatives]];
-            }
+        // Each XML element keeps its parsed tree alive, so the creatives stay valid after this loop.
+        HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+        if (ad.wrapper) {
+            [creatives addObjectsFromArray:[ad.wrapper creatives]];
+        } else if (ad.inLine) {
+            [creatives addObjectsFromArray:[ad.inLine creatives]];
         }
     }
     [self.endCardManager fetchEndCardsFromCreatives:creatives completion:completion];
@@ -731,7 +724,7 @@ NSInteger const PNLiteResponseStatusOK = 200;
                 [HyBidMarkupUtils isVastXml:dataString completion:^(BOOL isVAST, HyBidVASTParserError* error) {
                     if (error) {
                         [self invokeDidFail:error];
-                        [self.vastEventProcessor sendVASTUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                        [self.vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
                         return;
                     }
                     if (!isVAST) {

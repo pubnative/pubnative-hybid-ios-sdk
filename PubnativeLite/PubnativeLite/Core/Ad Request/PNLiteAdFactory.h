@@ -22,4 +22,14 @@
                                      isUsingOpenRTB:(BOOL)isUsingOpenRTB
                                 mediationVendorName: (NSString*) mediationVendorName;
 
+- (PNLiteAdRequestModel *)createAdRequestWithZoneID:(NSString *)zoneID
+                                       withAppToken:(NSString *)apptoken
+                                         withAdSize:(HyBidAdSize *)adSize
+                         withSupportedAPIFrameworks:(NSArray<NSString *> *)supportedAPIFrameworks
+                                withIntegrationType:(IntegrationType)integrationType
+                                         isRewarded:(BOOL)isRewarded
+                                     isUsingOpenRTB:(BOOL)isUsingOpenRTB
+                                mediationVendorName: (NSString*) mediationVendorName
+                                  mediationAdUnitID: (NSString*) mediationAdUnitID;
+
 @end

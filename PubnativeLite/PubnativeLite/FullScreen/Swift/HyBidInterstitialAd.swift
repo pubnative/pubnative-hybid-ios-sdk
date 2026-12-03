@@ -209,9 +209,7 @@ public class HyBidInterstitialAd: NSObject {
             self.initialRenderTimestamp = Date().timeIntervalSince1970
             let initialLoadTimestamp = (self.initialLoadTimestamp ?? 0.0)
             let adExpireTime = initialLoadTimestamp + TIME_TO_EXPIRE
-            if let zoneID = self.zoneID{
-                HyBidSessionManager.sharedInstance.sessionDuration(zoneID: zoneID)
-            }
+            HyBidSessionManager.sharedInstance.sessionDuration(zoneID: self.zoneID)
             if initialLoadTimestamp < adExpireTime {
                 self.interstitialPresenter?.show()
             } else {
@@ -231,9 +229,7 @@ public class HyBidInterstitialAd: NSObject {
             self.initialRenderTimestamp = Date().timeIntervalSince1970
             let initialLoadTimestamp = (self.initialLoadTimestamp ?? 0.0)
             let adExpireTime = initialLoadTimestamp + TIME_TO_EXPIRE
-            if let zoneID = self.zoneID{
-                HyBidSessionManager.sharedInstance.sessionDuration(zoneID: zoneID)
-            }
+            HyBidSessionManager.sharedInstance.sessionDuration(zoneID: self.zoneID)
             if initialLoadTimestamp < adExpireTime {
                 self.interstitialPresenter?.show(from: viewController)
             } else {
@@ -247,6 +243,19 @@ public class HyBidInterstitialAd: NSObject {
         }
     }
     
+    // A show the SDK did not present (13/14, e.g. a VAST ad over a VAST full-screen ad, VMI-1994). The ad loaded fine
+    // and stays ready, so this is a render error: no load_fail event or LOAD_FAIL beacon for it.
+    private func failRefusedShow(error: NSError) {
+        if HyBidSDKConfig.sharedConfig.reporting {
+            var properties = HyBid.reportingManager().addCommonProperties(forAd: self.ad, withRequest: self.interstitialAdRequest)
+            properties[Common.ERROR_MESSAGE] = error.localizedDescription
+            properties[Common.ERROR_CODE] = String(format: "%ld", error.code)
+            self.reportEvent(EventType.RENDER_ERROR, properties: properties)
+        }
+        HyBidLogger.errorLog(fromClass: String(describing: HyBidInterstitialAd.self), fromMethod: #function, withMessage: error.localizedDescription)
+        self.delegate?.interstitialDidFailWithError(error)
+    }
+
     func hide(from viewController: UIViewController) {
         self.interstitialPresenter?.hide(from: viewController)
     }
@@ -513,6 +522,10 @@ extension HyBidInterstitialAd {
     }
     
     func interstitialPresenter(_ interstitialPresenter: HyBidInterstitialPresenter!, didFailWithError error: Error!) {
+        let refusedShow: NSError = .hyBidRenderingInterstitial()
+        if let error = error as NSError?, error.domain == refusedShow.domain, error.code == refusedShow.code {
+            return self.failRefusedShow(error: error)
+        }
         self.invokeDidFailWithError(error: error)
     }
     

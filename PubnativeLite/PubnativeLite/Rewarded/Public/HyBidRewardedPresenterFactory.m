@@ -66,7 +66,7 @@
             HyBidMRAIDRewardedPresenter *mraidRewardedPresenter = [[HyBidMRAIDRewardedPresenter alloc] initWithAd:ad withSkipOffset:htmlSkipOffset];
             return mraidRewardedPresenter;
         }
-        case VAST_REWARDED: {
+        case VAST_INTERSTITIAL: {
             PNLiteVASTRewardedPresenter *vastRewardedPresenter = [[PNLiteVASTRewardedPresenter alloc] initWithAd:ad
                                                                                                withCloseOnFinish:closeOnFinish];
             return vastRewardedPresenter;

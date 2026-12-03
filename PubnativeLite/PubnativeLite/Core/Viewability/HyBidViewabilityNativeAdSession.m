@@ -38,6 +38,11 @@
 - (HyBidOMIDAdSessionWrapper *)createOMIDAdSessionforNative:(UIView *)view withScript:(NSMutableArray *)scripts {
     if (![HyBidViewabilityManager sharedInstance].isViewabilityMeasurementActivated) return nil;
 
+    if (scripts.count == 0) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"No verification scripts, native ad session not created."];
+        return nil;
+    }
+
     NSError *contextError;
     id partner = [HyBidViewabilityManager sharedInstance].partner;
     
@@ -68,36 +73,13 @@
         #endif
     }
 
-    return [self initialiseOMIDAdSessionForView:view withSessionContext:context andImpressionOwner:OMIDNativeOwner andMediaEventsOwner:OMIDNoneOwner];
-}
-
-- (HyBidOMIDAdSessionWrapper *)initialiseOMIDAdSessionForView:(UIView *)view
-                                      withSessionContext:(id)context
-                                      andImpressionOwner:(OMIDOwner)impressionOwner
-                                     andMediaEventsOwner:(OMIDOwner)mediaEventsOwner {
-    NSError *configurationError;
-    
-    id config = nil;
-
-    if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
-        #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
-        config = [[OMIDPubnativenetAdSessionConfiguration alloc] initWithCreativeType:OMIDCreativeTypeNativeDisplay
-                                                                      impressionType:OMIDImpressionTypeBeginToRender
-                                                                     impressionOwner:impressionOwner
-                                                                    mediaEventsOwner:mediaEventsOwner
-                                                          isolateVerificationScripts:NO
-                                                                               error:&configurationError];
-        #endif
-    } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
-        #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
-        config = [[OMIDSmaatoAdSessionConfiguration alloc] initWithCreativeType:OMIDCreativeTypeNativeDisplay
-                                                                 impressionType:OMIDImpressionTypeBeginToRender
-                                                                impressionOwner:impressionOwner
-                                                               mediaEventsOwner:mediaEventsOwner
-                                                     isolateVerificationScripts:NO
-                                                                          error:&configurationError];
-        #endif
+    if (!context) {
+        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Failed to create native ad session context: %@", contextError.localizedDescription]];
+        return nil;
     }
+
+    id config = [[HyBidViewabilityManager sharedInstance] getNativeDisplayAdSessionConfiguration];
+    if (!config) return nil;
 
     NSError *sessionError;
     id omidAdSession = nil;
@@ -116,41 +98,22 @@
         #endif
     }
 
-    if (omidAdSession) {
-        [omidAdSession setMainAdView:view];
+    if (!omidAdSession) {
+        [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat:@"Failed to create native ad session: %@", sessionError.localizedDescription]];
+        return nil;
     }
 
+    [omidAdSession setMainAdView:view];
     [[HyBidViewabilityManager sharedInstance] reportEvent:HyBidReportingEventType.AD_SESSION_INITIALIZED];
 
     return [[HyBidOMIDAdSessionWrapper alloc] initWithAdSession:omidAdSession];
 }
 
-- (void)fireOMIDAdLoadEvent:(HyBidOMIDAdSessionWrapper *)omidAdSessionWrapper {
-    [super fireOMIDAdLoadEvent:omidAdSessionWrapper];
-    
-    if (![HyBidViewabilityManager sharedInstance].isViewabilityMeasurementActivated) return;
-    
-    if (omidAdSessionWrapper) {
-        id adEvents = [[HyBidViewabilityManager sharedInstance] getAdEvents:omidAdSessionWrapper];
+- (void)updateMainAdView:(UIView *)view forOMIDAdSession:(HyBidOMIDAdSessionWrapper *)omidAdSessionWrapper {
+    id omidAdSession = omidAdSessionWrapper.adSession;
+    if (!omidAdSession || !view || [omidAdSession mainAdView] == view) return;
 
-        NSError *loadedError;
-        if (adEvents) {
-            if ([HyBid getIntegrationType] == SDKIntegrationTypeHyBid) {
-                #if __has_include(<OMSDK_Pubnativenet/OMIDImports.h>)
-                [(OMIDPubnativenetAdEvents *)adEvents loadedWithError:&loadedError];
-                #endif
-            } else if ([HyBid getIntegrationType] == SDKIntegrationTypeSmaato) {
-                #if __has_include(<OMSDK_Smaato/OMIDImports.h>)
-                [(OMIDSmaatoAdEvents *)adEvents loadedWithError:&loadedError];
-                #endif
-            }
-        }
-
-        if (loadedError) {
-            [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Error firing ad load event"];
-        }
-    }
+    [omidAdSession setMainAdView:view];
 }
 
 @end
-

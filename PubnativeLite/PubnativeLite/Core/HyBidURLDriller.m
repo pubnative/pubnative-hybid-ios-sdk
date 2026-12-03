@@ -24,7 +24,7 @@ NSTimeInterval const kHyBidURLDrillerTimeout = 5; // seconds
 @property (nonatomic, strong) NSURL *url;
 @property (nonatomic, strong) NSURL *lastURL;
 @property (nonatomic, strong) NSString *trackingType;
-@property (nonatomic, assign) HyBidClickThroughType clickThroughType;
+@property (nonatomic, strong) HyBidClickThrough *clickThrough;
 
 @end
 
@@ -45,9 +45,9 @@ NSTimeInterval const kHyBidURLDrillerTimeout = 5; // seconds
 }
 
 - (void)startClickThroughDrillWithURLString:(NSString *)urlString
-                                       type:(HyBidClickThroughType)type
+                               clickThrough:(HyBidClickThrough *)clickThrough
                                    delegate:(NSObject<HyBidURLDrillerDelegate> *)delegate {
-    self.clickThroughType = type;
+    self.clickThrough = clickThrough;
     [self startDrillWithURLString:urlString delegate:delegate];
 }
 
@@ -108,9 +108,8 @@ NSTimeInterval const kHyBidURLDrillerTimeout = 5; // seconds
 }
 
 - (void)reportClickThroughOpened:(BOOL)opened {
-    HyBidClickThroughType type = self.clickThroughType;
-    self.clickThroughType = HyBidClickThroughTypeNone;
-    [HyBidAutomaticClickTrackingUtil reportClickThroughURL:self.url.absoluteString type:type opened:opened];
+    [self.clickThrough reportOpened:opened];
+    self.clickThrough = nil;
 }
 
 - (BOOL)isFinalURL:(NSURL*)url {

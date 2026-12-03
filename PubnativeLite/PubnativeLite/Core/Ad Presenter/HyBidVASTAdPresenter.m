@@ -5,8 +5,8 @@
 //
 
 #import "HyBidVASTAdPresenter.h"
+#import "HyBidAdPresenter+Internal.h"
 #import "PNLiteVASTPlayerViewController.h"
-#import "HyBidVideoAdCache.h"
 #import "HyBidVideoAdCacheItem.h"
 
 CGFloat const PNLiteVASTMRectWidth = 300.0f;
@@ -45,19 +45,7 @@ CGFloat const PNLiteVASTMRectHeight = 250.0f;
 - (void)load {
     self.player = [[PNLiteVASTPlayerViewController alloc] initPlayerWithAdModel:self.adModel withAdFormat:HyBidAdFormatBanner];
     self.player.delegate = self;
-    NSString *vast = self.adModel.isUsingOpenRTB
-    ? self.adModel.openRtbVast
-    : self.adModel.vast;
-    if (self.adModel.zoneID != nil && self.adModel.zoneID.length > 0) {
-        self.videoAdCacheItem = [[HyBidVideoAdCache sharedInstance] retrieveVideoAdCacheItemFromCacheWithZoneID:self.adModel.zoneID];
-        if (!self.videoAdCacheItem) {
-            [self.player loadWithVastString:vast];
-        } else {
-            [self.player loadWithVideoAdCacheItem:self.videoAdCacheItem];
-        }
-    } else {
-        [self.player loadWithVastString:vast];
-    }
+    self.videoAdCacheItem = [self.player loadAdModel];
 
 }
 
@@ -70,6 +58,11 @@ CGFloat const PNLiteVASTMRectHeight = 250.0f;
 
 - (void)stopTracking {
     [self.player stop];
+}
+
+- (void)tearDown {
+    // stop only pauses once an end card is on top, so close the player for good
+    [self.player close];
 }
 
 - (UIView *)buildContainerWithVASTPlayer:(PNLiteVASTPlayerViewController *)player {

@@ -6,6 +6,8 @@
 
 #import "HyBidMRAIDRewardedPresenter.h"
 #import "HyBidMRAIDView.h"
+#import "HyBidMRAIDView+Internal.h"
+#import "HyBidRewardedPresenter+Internal.h"
 #import "HyBidMRAIDServiceDelegate.h"
 #import "HyBidMRAIDServiceProvider.h"
 #import "UIApplication+PNLiteTopViewController.h"
@@ -77,6 +79,8 @@
                                                 skipOffset:_skipOffset
                                                  isEndcard:NO
                                  shouldHandleInterruptions:YES];
+    self.mraidView.isRewarded = YES;
+    self.skOverlayDelegate = self.mraidView;
 }
 
 - (void)show {
@@ -163,6 +167,7 @@
     [self.delegate rewardedPresenterDidShow:self];
     if (self.mraidView) {
         [self.mraidView startAdSession];
+        [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:HyBidReportingEventType.SHOW ad:self.ad];
     }
     [self.aakCustomClickAd startImpressionWithAdView: [mraidView modalView]];
 }
@@ -172,7 +177,12 @@
     if (self.mraidView) {
         [self.mraidView stopAdSession];
     }
-    [self.delegate rewardedPresenterDidDismiss:self];
+    [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
+    if (mraidView.closedByApp && [self.delegate respondsToSelector:@selector(rewardedPresenterDidDismissWithoutReward:)]) {
+        [(id<HyBidRewardedPresenterInternalDelegate>)self.delegate rewardedPresenterDidDismissWithoutReward:self];
+    } else {
+        [self.delegate rewardedPresenterDidDismiss:self];
+    }
     [self.delegate rewardedPresenterDidFinish:self];
 }
 

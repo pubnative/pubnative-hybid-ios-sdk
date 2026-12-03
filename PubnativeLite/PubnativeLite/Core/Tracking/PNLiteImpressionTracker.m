@@ -75,15 +75,18 @@ NSTimeInterval const kPNImpressionCheckPeriod = 0.25f; // Check every 250 ms
 }
 
 - (void)clear {
-    self.isVisibiltyCheckValid = NO;
-    self.isVisibiltyCheckScheduled = NO;
-    if (self.visibleViews) {
-        [self.visibleViews removeAllObjects];
-        self.visibleViews = nil;
-    }
-    if (self.visibilityTracker) {
-        [self.visibilityTracker clear];
-        self.visibilityTracker = nil;
+    // checkVisibility walks visibleViews on a background queue under this lock.
+    @synchronized (self) {
+        self.isVisibiltyCheckValid = NO;
+        self.isVisibiltyCheckScheduled = NO;
+        if (self.visibleViews) {
+            [self.visibleViews removeAllObjects];
+            self.visibleViews = nil;
+        }
+        if (self.visibilityTracker) {
+            [self.visibilityTracker clear];
+            self.visibilityTracker = nil;
+        }
     }
 }
 
@@ -129,6 +132,7 @@ NSTimeInterval const kPNImpressionCheckPeriod = 0.25f; // Check every 250 ms
 }
 
 - (void)checkVisibility {
+    NSMutableArray<UIView *> *detectedViews = [NSMutableArray array];
     @synchronized (self) {
         if(self.visibleViews && [self.visibleViews count] > 0) {
             long count = [self.visibleViews count];
@@ -143,8 +147,8 @@ NSTimeInterval const kPNImpressionCheckPeriod = 0.25f; // Check every 250 ms
                         NSTimeInterval elapsedTime = currentTimestamp - item.timestamp;
                         if(self.minVisibleTime <= elapsedTime) {
                             if(item.view) {
+                                [detectedViews addObject:item.view];
                                 [self removeView:item.view];
-                                [self invokeImpressionDetected:item.view];
                             }
                         }
                     }
@@ -155,6 +159,10 @@ NSTimeInterval const kPNImpressionCheckPeriod = 0.25f; // Check every 250 ms
                 [self scheduleNextRun];
             }
         }
+    }
+    // Outside the lock: the publisher's impression callback can wait on main, where clear and scheduleNextRun take it.
+    for (UIView *view in detectedViews) {
+        [self invokeImpressionDetected:view];
     }
 }
 

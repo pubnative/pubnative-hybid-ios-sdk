@@ -38,6 +38,7 @@
     self.showAdButton.enabled = NO;
     self.adFormatSwitch.accessibilityIdentifier = @"openRTBAdFormatSwitch";
     self.adFormatSwitch.hidden = YES;
+    [self addShowStoreProductButtonAboveView:self.debugButton];
 }
 
 - (IBAction)requestInterstitialTouchUpInside:(id)sender {
@@ -49,6 +50,7 @@
     [self clearDebugTools];
     self.debugButton.hidden = YES;
     self.showAdButton.hidden = YES;
+    [self setStoreProductAd:nil adFormat:nil];
     [self.interstitialLoaderIndicator startAnimating];
     self.interstitialAd = [[HyBidInterstitialAd alloc] initWithZoneID:[[NSUserDefaults standardUserDefaults] stringForKey:kHyBidDemoZoneIDKey] andWithDelegate:self];
     [self.interstitialAd setIsAutoCacheOnLoad: self.adCachingSwitch.isOn];
@@ -107,6 +109,7 @@
     self.showAdButton.hidden = NO;
     self.prepareButton.enabled = !self.adCachingSwitch.isOn;
     self.showAdButton.enabled = YES;
+    [self setStoreProductAd:self.interstitialAd.ad adFormat:HyBidReportingAdFormat.FULLSCREEN];
     [self.interstitialLoaderIndicator stopAnimating];
 }
 

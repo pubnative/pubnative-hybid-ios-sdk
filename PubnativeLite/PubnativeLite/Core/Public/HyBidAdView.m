@@ -7,6 +7,7 @@
 #import "HyBidAdView.h"
 #import "HyBidIntegrationType.h"
 #import "HyBidBannerPresenterFactory.h"
+#import "HyBidAdPresenter+Internal.h"
 #import "HyBidAdImpression.h"
 #import "HyBidVastTagAdSource.h"
 #import "HyBidSignalDataProcessor.h"
@@ -52,7 +53,7 @@
 @synthesize autoRefreshTimeInSeconds = _autoRefreshTimeInSeconds;
 
 - (void)dealloc {
-    [self stopTracking];
+    [self releaseAdPresenter];
     if (self.skanImpressionTimer) {
         [self stopSKANImpressionTracking];
     }
@@ -60,7 +61,6 @@
     self.zoneID = nil;
     self.appToken = nil;
     self.delegate = nil;
-    self.adPresenter = nil;
     self.adRequest = nil;
     self.adSize = nil;
     self.loadReportingProperties = nil;
@@ -109,7 +109,21 @@
     return self;
 }
 
+- (void)releaseAdPresenter {
+    HyBidAdPresenter *adPresenter = self.adPresenter;
+    if (!adPresenter) { return; }
+    self.adPresenter = nil;
+    // the outgoing ad must not report back while it is kept alive below
+    adPresenter.delegate = nil;
+    [adPresenter tearDown];
+    // IAB: keep the ad alive for about a second after its OM session finishes
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        (void)adPresenter;
+    });
+}
+
 - (void)cleanUp {
+    [self releaseAdPresenter];
     [self removeAllSubViewsFrom:self];
     [self.container removeFromSuperview];
     self.container = nil;
@@ -429,6 +443,7 @@
     self.initialLoadTimestamp = currentTime;
     NSTimeInterval adExpireTime = self.initialLoadTimestamp + TIME_TO_EXPIRE;
     if (currentTime < adExpireTime) {
+        [self releaseAdPresenter];
         self.adPresenter = [self createAdPresenter];
         if (!self.adPresenter) {
             [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Could not create valid ad presenter."];
@@ -446,6 +461,7 @@
 }
 
 - (void)renderAdForSignalData {
+    [self releaseAdPresenter];
     self.adPresenter = [self createAdPresenter];
     if (!self.adPresenter) {
         [HyBidLogger errorLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Could not create valid ad presenter."];

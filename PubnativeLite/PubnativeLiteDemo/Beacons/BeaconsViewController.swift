@@ -76,6 +76,8 @@ class BeaconsViewController: UIViewController {
         HyBidBeaconsInspector.shared.adBeaconsFromLastResponse { [weak self] items in
             guard let self else { return }
             DispatchQueue.main.async {
+                // Parsing can take a while (a Wrapper target that doesn't answer), the Tracker report may be on screen by now.
+                guard self.selectedSegmentIndex == 0 else { return }
                 self.beacons = items
                 self.updateSearchResults(for: self.searchController)
             }

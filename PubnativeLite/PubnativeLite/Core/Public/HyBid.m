@@ -99,8 +99,16 @@ static SDKIntegrationType _sdkIntegrationType = SDKIntegrationTypeHyBid;
     return [self getCustomRequestSignalData:mediationVendorName minimize:NO];
 }
 
++ (NSString *)getCustomRequestSignalData:(NSString *)mediationVendorName mediationAdUnitID:(NSString *)mediationAdUnitID {
+    return [self getCustomRequestSignalData:mediationVendorName mediationAdUnitID:mediationAdUnitID minimize:NO];
+}
+
 + (NSString *)getCustomRequestSignalData:(NSString *)mediationVendorName minimize:(BOOL)minimize {
-    PNLiteAdRequestModel* adRequestModel = [[PNLiteAdFactory alloc]createAdRequestWithZoneID:@"" withAppToken:@"" withAdSize:HyBidAdSize.SIZE_INTERSTITIAL withSupportedAPIFrameworks:nil withIntegrationType:IN_APP_BIDDING isRewarded:NO isUsingOpenRTB:NO mediationVendorName:mediationVendorName];
+    return [self getCustomRequestSignalData:mediationVendorName mediationAdUnitID:nil minimize:minimize];
+}
+
++ (NSString *)getCustomRequestSignalData:(NSString *)mediationVendorName mediationAdUnitID:(NSString *)mediationAdUnitID minimize:(BOOL)minimize {
+    PNLiteAdRequestModel* adRequestModel = [[PNLiteAdFactory alloc]createAdRequestWithZoneID:@"" withAppToken:@"" withAdSize:HyBidAdSize.SIZE_INTERSTITIAL withSupportedAPIFrameworks:nil withIntegrationType:IN_APP_BIDDING isRewarded:NO isUsingOpenRTB:NO mediationVendorName:mediationVendorName mediationAdUnitID:mediationAdUnitID];
     if (minimize) {
         [adRequestModel.requestParameters removeObjectForKey:HyBidRequestParameter.skAdNetworkAdNetworkIDs];
     }
@@ -125,6 +133,10 @@ static SDKIntegrationType _sdkIntegrationType = SDKIntegrationTypeHyBid;
 
 + (NSString*)getEncodedCustomRequestSignalData:(NSString*) mediationVendorName {
     return [self encodeToBase64: [self getCustomRequestSignalData:mediationVendorName minimize:NO]];
+}
+
++ (NSString*)getEncodedCustomRequestSignalData:(NSString*) mediationVendorName mediationAdUnitID:(NSString*) mediationAdUnitID {
+    return [self encodeToBase64: [self getCustomRequestSignalData:mediationVendorName mediationAdUnitID:mediationAdUnitID minimize:NO]];
 }
 
 + (NSString*)getEncodedCustomRequestSignalData:(NSString*) mediationVendorName minimize:(BOOL)minimize  {

@@ -125,6 +125,20 @@
     return [UIImage imageWithContentsOfFile:imagePath];
 }
 
+#pragma mark - Inert
+
+- (void)setInert:(BOOL)inert {
+    _inert = inert;
+    // An empty mask stops the drawing only; hit testing ignores masks, so the button still takes the tap
+    self.layer.mask = inert ? [CALayer layer] : nil;
+    self.accessibilityElementsHidden = inert;
+}
+
+- (void)sendAction:(SEL)action to:(id)target forEvent:(UIEvent *)event {
+    if (self.isInert) { return; }
+    [super sendAction:action to:target forEvent:event];
+}
+
 #pragma mark - Configurable tappable size
 
 + (CGFloat)touchSizeBasedOn:(HyBidAd *)ad {

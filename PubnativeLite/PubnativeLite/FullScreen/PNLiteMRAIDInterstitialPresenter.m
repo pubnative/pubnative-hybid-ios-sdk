@@ -173,6 +173,7 @@
     if (self.mraidView) {
         [self.mraidView stopAdSession];
     }
+    [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
     [self.delegate interstitialPresenterDidDismiss:self];
     [self.delegate interstitialPresenterDidFinish:self];
 }

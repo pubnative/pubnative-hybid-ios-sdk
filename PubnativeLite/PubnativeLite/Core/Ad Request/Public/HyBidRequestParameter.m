@@ -50,6 +50,7 @@
 + (NSString * _Nonnull)bundleId                      { return @"bundleid"; }
 + (NSString * _Nonnull)displayManager                { return @"displaymanager"; }
 + (NSString * _Nonnull)displayManagerVersion         { return @"displaymanagerver"; }
++ (NSString * _Nonnull)mediationAdUnitId             { return @"mediationadunitid"; }
 + (NSString * _Nonnull)usprivacy                     { return @"usprivacy"; }
 + (NSString * _Nonnull)userconsent                   { return @"userconsent"; }
 + (NSString * _Nonnull)gppstring                     { return @"gpp"; }

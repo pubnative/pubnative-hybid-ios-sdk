@@ -23,6 +23,11 @@
 
 @property (nonatomic, strong)HyBidXMLEx *parser;
 
+@property (nonatomic, strong)NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *failedWrapperErrorURLs;
+
+// Set for every failed Wrapper, also one without an Error URL.
+@property (nonatomic, assign)BOOL hasFailedWrapper;
+
 @end
 
 @implementation HyBidVASTModel
@@ -51,10 +56,15 @@
     
     NSArray *result = [[self.parser rootElement] query:@"Ad"];
     for (int i = 0; i < [result count]; i++) {
-        HyBidVASTAd *ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i]];
+        HyBidVASTAd *ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i] vastVersion:[self version]];
         [ads addObject:ad];
     }
     return ads;
+}
+
+- (HyBidVASTAd *)playedAd
+{
+    return [HyBidVASTAd playedAdFromAds:[self ads]];
 }
 
 - (HyBidVASTErrorTagURLs)errors
@@ -89,6 +99,49 @@
         self.vastArray = [NSMutableArray array];
     }
     [self.vastArray addObject: vastString];
+}
+
+// Hidden like addVASTDocument:, only the parser adds them.
+- (void)addFailedWrapperErrorURLs:(HyBidVASTErrorTagURLs)errorURLs errorCode:(NSInteger)errorCode {
+    self.hasFailedWrapper = YES;
+    if (errorURLs.count == 0) { return; }
+    if (!self.failedWrapperErrorURLs) {
+        self.failedWrapperErrorURLs = [NSMutableDictionary dictionary];
+    }
+    NSMutableArray<NSString *> *codeErrorURLs = self.failedWrapperErrorURLs[@(errorCode)];
+    if (!codeErrorURLs) {
+        codeErrorURLs = [NSMutableArray array];
+        self.failedWrapperErrorURLs[@(errorCode)] = codeErrorURLs;
+    }
+    [codeErrorURLs addObjectsFromArray:errorURLs];
+}
+
+- (NSDictionary<NSNumber *, HyBidVASTErrorTagURLs> *)failedWrapperErrorURLsByErrorCode {
+    return self.failedWrapperErrorURLs ?: @{};
+}
+
+- (NSDictionary<NSNumber *, HyBidVASTErrorTagURLs> *)skippedAdErrorURLsByErrorCode {
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *> *errorURLs = [NSMutableDictionary dictionary];
+    for (NSData *vastDocument in [[NSOrderedSet orderedSetWithArray:self.vastArray ?: @[]] array]) {
+        NSString *xml = [[NSString alloc] initWithData:vastDocument encoding:NSUTF8StringEncoding];
+        NSMutableArray<HyBidVASTAd *> *ads = [NSMutableArray array];
+        HyBidXMLElementEx *rootElement = [[HyBidXMLEx parserWithXML:xml] rootElement];
+        for (HyBidXMLElementEx *adElement in [rootElement query:@"Ad"]) {
+            [ads addObject:[[HyBidVASTAd alloc] initWithXMLElement:adElement vastVersion:[rootElement attribute:@"version"]]];
+        }
+        for (HyBidVASTAd *ad in [HyBidVASTAd unplayableAdsSkippedForPlayedAdInAds:ads]) {
+            NSNumber *errorCode = @([ad errorCodeWhenUnplayable]);
+            for (HyBidVASTError *error in [[ad inLine] errors]) {
+                if (error.content) {
+                    if (!errorURLs[errorCode]) {
+                        errorURLs[errorCode] = [NSMutableArray array];
+                    }
+                    [errorURLs[errorCode] addObject:error.content];
+                }
+            }
+        }
+    }
+    return errorURLs;
 }
 
 - (NSString *)vastString

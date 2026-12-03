@@ -10,12 +10,12 @@ import Foundation
 public class HyBidConstants: NSObject {
     
     @objc public static let HYBID_SDK_NAME = "HyBid"
-    @objc public static let HYBID_OMSDK_VERSION = "1.6.3"
-    @objc public static let HYBID_SDK_VERSION = "3.9.3"
-    @objc public static let SMAATO_SDK_VERSION = "23.2.2"
+    @objc public static let HYBID_OMSDK_VERSION = "1.6.10"
+    @objc public static let HYBID_SDK_VERSION = "3.10.0"
+    @objc public static let SMAATO_SDK_VERSION = "23.3.0"
     @objc public static let HYBID_OMSDK_IDENTIFIER = "Pubnativenet"
     @objc public static let SMAATO_OMSDK_IDENTIFIER = "Smaato"
-    @objc public static let SMAATO_OMSDK_VERSION = "1.6.3"
+    @objc public static let SMAATO_OMSDK_VERSION = "1.6.7"
     @objc public static let RENDERING_SUCCESS = "rendering success"
     @objc public static let AD_SESSION_DATA = "ad_session_data"
     @objc public static let PERCENT_VISIBLE = "percentVisible"

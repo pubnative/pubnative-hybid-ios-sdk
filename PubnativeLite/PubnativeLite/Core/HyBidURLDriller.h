@@ -25,7 +25,7 @@
                        delegate:(NSObject<HyBidURLDrillerDelegate> *)delegate
                withTrackingType:(NSString *)trackingType;
 - (void)startClickThroughDrillWithURLString:(NSString *)urlString
-                                       type:(HyBidClickThroughType)type
+                               clickThrough:(HyBidClickThrough *)clickThrough
                                    delegate:(NSObject<HyBidURLDrillerDelegate> *)delegate;
 
 @end

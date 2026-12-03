@@ -262,3 +262,34 @@ NSArray *performXMLXPathQuery(NSData *document, NSString *query) {
     xmlFreeDoc(doc);
 	return result;
 }
+
+NSData *removeXMLXPathNodes(NSData *document, NSString *query) {
+    xmlDocPtr doc = xmlReadMemory([document bytes], (int)[document length], "", NULL, 0);
+    if (doc == NULL) {
+        NSLog(@"VAST - XML Util: Unable to parse.");
+        return nil;
+    }
+    xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
+    xmlXPathObjectPtr xpathObj = xpathCtx ? xmlXPathEvalExpression((xmlChar *)[query cStringUsingEncoding:NSUTF8StringEncoding], xpathCtx) : NULL;
+    if (xpathObj && xpathObj->nodesetval) {
+        for (NSInteger i = 0; i < xpathObj->nodesetval->nodeNr; i++) {
+            xmlNodePtr node = xpathObj->nodesetval->nodeTab[i];
+            xmlUnlinkNode(node);
+            xmlFreeNode(node);
+            // xmlXPathFreeObject reads each node it still holds.
+            xpathObj->nodesetval->nodeTab[i] = NULL;
+        }
+    }
+    if (xpathObj) { xmlXPathFreeObject(xpathObj); }
+    if (xpathCtx) { xmlXPathFreeContext(xpathCtx); }
+    
+    // Only the root element, without an XML declaration, like the documents the parser stores.
+    NSData *result = nil;
+    xmlBufferPtr buffer = xmlBufferCreate();
+    if (buffer && xmlNodeDump(buffer, doc, xmlDocGetRootElement(doc), 0, 0) >= 0) {
+        result = [NSData dataWithBytes:xmlBufferContent(buffer) length:xmlBufferLength(buffer)];
+    }
+    if (buffer) { xmlBufferFree(buffer); }
+    xmlFreeDoc(doc);
+    return result;
+}

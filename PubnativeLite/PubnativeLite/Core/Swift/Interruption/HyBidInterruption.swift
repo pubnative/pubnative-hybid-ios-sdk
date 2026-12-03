@@ -10,6 +10,7 @@ enum HyBidInterruptionType {
     case appLifeCycle
     case feedbackView
     case internalBrowser
+    case appScreenOnTop
 }
 
 struct HyBidInterruption {

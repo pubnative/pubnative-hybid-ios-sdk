@@ -26,6 +26,20 @@
 - (void)skipTimerCompleted { self.skipTimerCompletedCalled = YES; }
 @end
 
+/// Removes the overlay from its ad view as soon as it starts, before its queued constraints run.
+@interface HyBidSkipOverlayRemovingDelegate : NSObject <HyBidSkipOverlayDelegate>
+@property (nonatomic, weak) HyBidSkipOverlay *overlay;
+@property (nonatomic, assign) BOOL removedTheOverlay;
+@end
+@implementation HyBidSkipOverlayRemovingDelegate
+- (void)skipButtonTapped {}
+- (void)skipTimerCompleted {}
+- (void)skipOverlayStarts {
+    [self.overlay removeFromSuperview];
+    self.removedTheOverlay = YES;
+}
+@end
+
 /// Unit tests for HyBidSkipOverlay to improve code coverage.
 @interface HyBidSkipOverlayTests : XCTestCase
 @end
@@ -109,6 +123,74 @@
     dispatch_async(dispatch_get_main_queue(), ^{ [drain fulfill]; });
     [self waitForExpectationsWithTimeout:1.0 handler:nil];
     XCTAssertNotNil(overlay.superview);
+}
+
+#pragma mark - VMI-1989: the queued constraints outlive the ad view or the overlay's place in it
+
+- (void)drainMainQueue {
+    XCTestExpectation *drained = [self expectationWithDescription:@"main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+    [self waitForExpectations:@[drained] timeout:30];
+}
+
+- (HyBidSkipOverlay *)simpleOverlay {
+    return [[HyBidSkipOverlay alloc] initWithSkipOffset:5
+                                     withCountdownStyle:HyBidCountdownSimple
+                         withContentInfoPositionTopLeft:NO
+                               withShouldShowSkipButton:YES
+                                                    ad:nil];
+}
+
+- (void)test_addSkipOverlay_adViewReleasedRightAway_doesNotCrashAndFreesTheAdView {
+    HyBidSkipOverlay *overlay = [self simpleOverlay];
+    __weak UIView *weakAdView;
+    @autoreleasepool {
+        UIView *adView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+        weakAdView = adView;
+        [overlay addSkipOverlayViewIn:adView delegate:nil];
+    }
+    // Only the queued blocks keep the ad view alive now. The constraints must be activated while it still exists.
+    [self drainMainQueue];
+
+    XCTAssertNil(weakAdView, @"the ad view is freed once the queued work has run");
+    [overlay updateTimerStateWithRemainingSeconds:0 withTimerState:HyBidTimerState_Stop];
+}
+
+- (void)test_addSkipOverlay_overlayRemovedBeforeItsConstraintsRun_doesNotActivateThem {
+    HyBidSkipOverlay *overlay = [self simpleOverlay];
+    UIView *adView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    HyBidSkipOverlayRemovingDelegate *delegate = [[HyBidSkipOverlayRemovingDelegate alloc] init];
+    delegate.overlay = overlay;
+    overlay.delegate = delegate;
+
+    // skipOverlayStarts runs in the block that adds the overlay, before the constraints are activated:
+    // like an ad that is closed in the same main-queue turn it was shown in.
+    [overlay addSkipOverlayViewIn:adView delegate:delegate];
+    [self drainMainQueue];
+
+    XCTAssertTrue(delegate.removedTheOverlay);
+    XCTAssertNil(overlay.superview);
+    for (NSLayoutConstraint *constraint in adView.constraints) {
+        XCTAssertFalse(constraint.firstItem == overlay || constraint.secondItem == overlay,
+                       @"no constraint ties the removed overlay to the ad view");
+    }
+    [overlay updateTimerStateWithRemainingSeconds:0 withTimerState:HyBidTimerState_Stop];
+}
+
+- (void)test_addSkipOverlay_activatesItsConstraintsInTheAdView {
+    HyBidSkipOverlay *overlay = [self simpleOverlay];
+    UIView *adView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+
+    [overlay addSkipOverlayViewIn:adView delegate:nil];
+    [self drainMainQueue];
+
+    XCTAssertEqual(overlay.superview, adView);
+    BOOL positioned = NO;
+    for (NSLayoutConstraint *constraint in adView.constraints) {
+        if (constraint.isActive && (constraint.firstItem == overlay || constraint.secondItem == overlay)) { positioned = YES; }
+    }
+    XCTAssertTrue(positioned, @"the overlay is still positioned in the ad view");
+    [overlay updateTimerStateWithRemainingSeconds:0 withTimerState:HyBidTimerState_Stop];
 }
 
 - (HyBidAd *)adWithRemoteConfigs:(NSDictionary *)jsondata {

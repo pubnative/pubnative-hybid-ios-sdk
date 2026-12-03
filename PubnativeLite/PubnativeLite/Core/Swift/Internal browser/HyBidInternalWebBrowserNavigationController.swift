@@ -29,6 +29,8 @@ import UIKit
     }
 }
 
+// A stable Objective-C name: the VAST player tells this SDK screen apart from the app's own screens over the ad (VMI-1946)
+@objc(HyBidInternalWebBrowserNavigationController)
 fileprivate class HyBidInternalWebBrowserNavigationController: UINavigationController {
     
     //-MARK: Variables

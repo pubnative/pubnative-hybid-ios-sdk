@@ -315,6 +315,8 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _No
 + (NSString * _Nonnull)BEACON_TYPE SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull VAST_TRACKER_TYPE;)
 + (NSString * _Nonnull)VAST_TRACKER_TYPE SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull IS_AUTO_STOREKIT;)
++ (NSString * _Nonnull)IS_AUTO_STOREKIT SWIFT_WARN_UNUSED_RESULT;
 - (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
 @end
 
@@ -449,6 +451,12 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _No
 + (NSString * _Nonnull)AUTO_STORE_KIT_IMPRESSION SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull AUTO_STORE_KIT_IMPRESSION_ERROR;)
 + (NSString * _Nonnull)AUTO_STORE_KIT_IMPRESSION_ERROR SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull STOREKIT_PRESENTATION_ERROR;)
++ (NSString * _Nonnull)STOREKIT_PRESENTATION_ERROR SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull STOREKIT_LOAD_ERROR;)
++ (NSString * _Nonnull)STOREKIT_LOAD_ERROR SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull STOREKIT_CLICK_SUPPRESSED;)
++ (NSString * _Nonnull)STOREKIT_CLICK_SUPPRESSED SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull AD_ATTRIBUTION_KIT_AD_TYPE_MACRO;)
 + (NSString * _Nonnull)AD_ATTRIBUTION_KIT_AD_TYPE_MACRO SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull AD_ATTRIBUTION_KIT_APP_IMPRESSION;)
@@ -811,6 +819,27 @@ typedef SWIFT_ENUM_NAMED(NSInteger, HyBidGDPRk, "HyBidGDPRKeys", open) {
   HyBidGDPRkGPPID = 9,
 };
 
+@class NSURL;
+@class NSData;
+@class NSURLResponse;
+@class NSURLSessionDataTask;
+@class NSURLRequest;
+SWIFT_CLASS("_TtC5HyBid16HyBidImageLoader")
+@interface HyBidImageLoader : NSObject
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly) NSInteger iconMaximumByteCount;)
++ (NSInteger)iconMaximumByteCount SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly) NSInteger imageMaximumByteCount;)
++ (NSInteger)imageMaximumByteCount SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly) CGFloat maximumSourcePixelCount;)
++ (CGFloat)maximumSourcePixelCount SWIFT_WARN_UNUSED_RESULT;
++ (NSURLSessionDataTask * _Nonnull)downloadDataFrom:(NSURL * _Nonnull)url maximumByteCount:(NSInteger)maximumByteCount completion:(void (^ _Nonnull)(NSData * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))completion;
++ (NSURLSessionDataTask * _Nonnull)downloadDataWith:(NSURLRequest * _Nonnull)request maximumByteCount:(NSInteger)maximumByteCount completion:(void (^ _Nonnull)(NSData * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))completion;
++ (void)loadImageFrom:(NSURL * _Nonnull)url maximumByteCount:(NSInteger)maximumByteCount maximumPixelSize:(CGFloat)maximumPixelSize completion:(void (^ _Nonnull)(UIImage * _Nullable, NSError * _Nullable))completion;
++ (UIImage * _Nullable)downsampledImageWith:(NSData * _Nonnull)data maximumPixelSize:(CGFloat)maximumPixelSize SWIFT_WARN_UNUSED_RESULT;
++ (BOOL)isSupportedImage:(NSData * _Nonnull)data SWIFT_WARN_UNUSED_RESULT;
+- (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
+@end
+
 SWIFT_CLASS("_TtC5HyBid24HyBidImpressionConstants")
 @interface HyBidImpressionConstants : NSObject
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull PLACEMENT_POSITION_UNKNOWN;)
@@ -855,13 +884,14 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) HyBidInterru
 + (HyBidInterruptionHandler * _Nonnull)shared SWIFT_WARN_UNUSED_RESULT;
 @property (nonatomic, weak) id <HyBidInterruptionDelegate> _Nullable overlappingElementDelegate;
 @property (nonatomic, weak) id <HyBidAdFeedbackViewDelegate> _Nullable feedbackViewDelegate;
-- (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
+- (nonnull instancetype)init;
 /// Assigns the delegate for <code>context</code> and pushes it on the active stack.
 - (void)activateContext:(enum HyBidAdContext)context with:(id <HyBidInterruptionDelegate> _Nonnull)delegate;
 /// Removes the context from the stack.
 - (void)deactivateContext:(enum HyBidAdContext)context;
 - (id <HyBidInterruptionDelegate> _Nullable)activeDelegate SWIFT_WARN_UNUSED_RESULT;
 - (BOOL)hasOnlyAppLifeCycleInterruption SWIFT_WARN_UNUSED_RESULT;
+- (BOOL)hasAdScreenOnTop SWIFT_WARN_UNUSED_RESULT;
 @end
 
 @interface HyBidInterruptionHandler (SWIFT_EXTENSION(HyBid))
@@ -870,7 +900,10 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) HyBidInterru
 @end
 
 @interface HyBidInterruptionHandler (SWIFT_EXTENSION(HyBid))
-- (void)productViewControllerDidFailWithError:(NSError * _Nonnull)error;
+- (void)appScreenDidCoverAd;
+- (void)appScreenDidUncoverAd;
+/// The ad closed while covered, so it never comes back to give the focus to
+- (void)adDidCloseWhileCoveredByAppScreen;
 @end
 
 @interface HyBidInterruptionHandler (SWIFT_EXTENSION(HyBid)) <HyBidAdFeedbackViewDelegate>
@@ -881,7 +914,10 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) HyBidInterru
 - (void)adFeedbackViewDidDismiss;
 @end
 
-@class NSData;
+@interface HyBidInterruptionHandler (SWIFT_EXTENSION(HyBid))
+- (void)productViewControllerDidFailWithError:(NSError * _Nonnull)error;
+@end
+
 @protocol HyBidInterstitialAdDelegate;
 SWIFT_CLASS("_TtC5HyBid19HyBidInterstitialAd")
 @interface HyBidInterstitialAd : NSObject
@@ -1120,8 +1156,10 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) HyBidSKAdNet
 @property (nonatomic) BOOL avoidAutoStoreKitPresentationAfterReplay;
 - (void)presentStoreKitViewWithProductParameters:(NSDictionary<NSString *, id> * _Nonnull)productParameters adFormat:(NSString * _Nonnull)adFormat isAutoStoreKitView:(BOOL)isAutoStoreKitView ad:(HyBidAd * _Nonnull)ad rootViewController:(UIViewController * _Nonnull)rootViewController;
 - (void)presentStoreKitViewWithProductParameters:(NSDictionary<NSString *, id> * _Nonnull)productParameters adFormat:(NSString * _Nonnull)adFormat isAutoStoreKitView:(BOOL)isAutoStoreKitView ad:(HyBidAd * _Nonnull)ad;
+- (void)reportSuppressedClickWithAdFormat:(NSString * _Nonnull)adFormat isAutoStoreKitView:(BOOL)isAutoStoreKitView ad:(HyBidAd * _Nullable)ad;
 - (BOOL)isSKProductViewControllerPresented SWIFT_WARN_UNUSED_RESULT;
-- (void)resetStoreKitPresentationState;
+- (void)resetStoreKitPresentationState SWIFT_DEPRECATED_MSG("Use cancelStoreKitRequest(for:) when the ad closes");
+- (void)cancelStoreKitRequestForAd:(HyBidAd * _Nullable)ad;
 - (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;
 @end
 
@@ -1144,10 +1182,13 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, strong) HyBidSession
 - (nonnull instancetype)init SWIFT_UNAVAILABLE;
 + (nonnull instancetype)new SWIFT_UNAVAILABLE_MSG("-init is unavailable");
 @property (nonatomic, readonly, copy) NSDictionary<NSString *, NSNumber *> * _Nonnull safeImpressionCounter;
+- (NSInteger)impressionDepthWithZoneID:(NSString * _Nullable)zoneID SWIFT_WARN_UNUSED_RESULT;
 - (void)setStartSession;
-- (void)updateSessionWithZoneID:(NSString * _Nonnull)zoneID;
-- (void)incrementImpressionCounterWithZoneID:(NSString * _Nonnull)zoneID;
-- (void)sessionDurationWithZoneID:(NSString * _Nonnull)zoneID;
+/// Applies the session boundary and refreshes <code>sessionDuration</code> before an ad request reads it.
+- (void)refreshSession;
+- (void)updateSessionWithZoneID:(NSString * _Nullable)zoneID;
+- (void)incrementImpressionCounterWithZoneID:(NSString * _Nullable)zoneID;
+- (void)sessionDurationWithZoneID:(NSString * _Nullable)zoneID;
 - (void)setAgeOfAppSinceCreated;
 - (NSString * _Nonnull)getAgeOfApp SWIFT_WARN_UNUSED_RESULT;
 @end
@@ -1270,9 +1311,6 @@ SWIFT_CLASS("_TtC5HyBid17HyBidTimeResolver")
 @class NSURLSession;
 @class NSURLSessionTask;
 @class NSHTTPURLResponse;
-@class NSURLRequest;
-@class NSURLSessionDataTask;
-@class NSURLResponse;
 SWIFT_CLASS("_TtC5HyBid18HyBidURLRedirector")
 @interface HyBidURLRedirector : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, weak) id <HyBidURLRedirectorDelegate> _Nullable delegate;
@@ -1309,6 +1347,8 @@ SWIFT_CLASS("_TtC5HyBid16HyBidVASTTracker")
 @property (nonatomic, readonly, copy) NSString * _Nonnull url;
 @property (nonatomic, readonly, copy) NSString * _Nullable beaconName;
 - (nonnull instancetype)initWithType:(NSString * _Nonnull)type url:(NSString * _Nonnull)url beaconName:(NSString * _Nullable)beaconName OBJC_DESIGNATED_INITIALIZER;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull parserErrorType;)
++ (NSString * _Nonnull)parserErrorType SWIFT_WARN_UNUSED_RESULT;
 - (BOOL)shouldBeTriggered SWIFT_WARN_UNUSED_RESULT;
 - (void)addToTriggeredTrackersList;
 + (void)cleanTriggeredTrackersList;
@@ -1352,6 +1392,8 @@ SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _No
 + (NSString * _Nonnull)COMPANION_CLICK_THROUGH SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull CLICK_TRACKING;)
 + (NSString * _Nonnull)CLICK_TRACKING SWIFT_WARN_UNUSED_RESULT;
+SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull COMPANION_CLICK_TRACKING;)
++ (NSString * _Nonnull)COMPANION_CLICK_TRACKING SWIFT_WARN_UNUSED_RESULT;
 SWIFT_CLASS_PROPERTY(@property (nonatomic, class, readonly, copy) NSString * _Nonnull PROGRESS;)
 + (NSString * _Nonnull)PROGRESS SWIFT_WARN_UNUSED_RESULT;
 - (nonnull instancetype)init OBJC_DESIGNATED_INITIALIZER;

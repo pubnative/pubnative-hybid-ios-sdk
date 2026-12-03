@@ -24,7 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)openWithNavigationType:(NSString *)navigationType clickthroughURL:(NSString * _Nullable)clickthroughURL;
 - (void)openWithNavigationType:(NSString *)navigationType
                clickthroughURL:(NSString * _Nullable)clickthroughURL
-              clickThroughType:(HyBidClickThroughType)clickThroughType;
+                  clickThrough:(HyBidClickThrough * _Nullable)clickThrough;
 
 @end
 

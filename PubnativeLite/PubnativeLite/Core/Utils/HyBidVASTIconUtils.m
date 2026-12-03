@@ -7,7 +7,6 @@
 #import "HyBidVASTIconUtils.h"
 #import "HyBidVideoAdProcessor.h"
 #import "HyBidVASTAd.h"
-#import "HyBidXMLEx.h"
 #import "HyBidVASTEventProcessor.h"
 #import "HyBidVASTParserError.h"
 
@@ -30,7 +29,15 @@
     }
 }
 
-- (void)getVASTIconFrom:(NSArray *)vastArray vastString:(NSString *)vast completion:(vastIconCompletionBlock)block {
+- (void)getVASTIconFrom:(NSArray *)vastArray vastString:(NSString *)vast completion:(vastIconCompletionBlock)completion {
+    // Only the first creative with icons is used, so a wrapper chain with icons in several documents completes once.
+    __block BOOL isBlockCalled = NO;
+    vastIconCompletionBlock block = ^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
+        if (!isBlockCalled) {
+            isBlockCalled = YES;
+            completion(icons, error);
+        }
+    };
     if (vastArray != nil && vastArray.count > 0) {
         [self extractIconsFromVASTArray:vastArray usingBlock:block];
     } else {
@@ -40,16 +47,10 @@
             NSMutableArray* vastArray = [[NSMutableArray alloc] initWithArray:[vastSet array]];
             if (error) {
                 HyBidVASTEventProcessor *vastEventProcessor = [[HyBidVASTEventProcessor alloc] init];
-                [vastEventProcessor sendVASTUrls: error.errorTagURLs withType:HyBidVASTParserErrorURL];
+                [vastEventProcessor sendVASTErrorUrls:error.errorTagURLs withType:HyBidVASTParserErrorURL errorCode:error.vastErrorCode];
                 block(nil, error);
             } else {
-                __block BOOL isBlockCalled = NO;
-                [self extractIconsFromVASTArray:vastArray usingBlock:^(NSArray<HyBidVASTIcon *> *icons, NSError *error) {
-                    if (!isBlockCalled) {
-                        isBlockCalled = YES;
-                        block(icons, error);
-                    }
-                }];
+                [self extractIconsFromVASTArray:vastArray usingBlock:block];
             }
         }];
     }
@@ -58,23 +59,15 @@
 - (NSArray<HyBidVASTIcon *> *)extractIconsFromVASTArray:(NSArray<NSData *> *)vastArray usingBlock:(vastIconCompletionBlock)block {
     NSArray<HyBidVASTIcon *> *icons;
     for (NSData *vast in vastArray) {
-        NSString *xml = [[NSString alloc] initWithData:vast encoding:NSUTF8StringEncoding];
-        HyBidXMLEx *parser = [HyBidXMLEx parserWithXML:xml];
-        NSArray *result = [[parser rootElement] query:@"Ad"];
-        for (int i = 0; i < [result count]; i++) {
-            HyBidVASTAd *ad;
-            HyBidVASTCreative *adCreative;
-            if (result[i]) {
-                ad = [[HyBidVASTAd alloc] initWithXMLElement:result[i]];
+        HyBidVASTAd *ad = [HyBidVASTAd playedAdFromVASTDocument:vast];
+        HyBidVASTCreative *adCreative;
+        if ([ad wrapper] != nil) {
+            for (HyBidVASTCreative *creative in [[ad wrapper] creatives]) {
+                [self retrieveIconsFrom:&adCreative block:block creative:creative icons:&icons];
             }
-            if ([ad wrapper] != nil) {
-                for (HyBidVASTCreative *creative in [[ad wrapper] creatives]) {
-                    [self retrieveIconsFrom:&adCreative block:block creative:creative icons:&icons];
-                }
-            } else if ([ad inLine] != nil) {
-                for (HyBidVASTCreative *creative in [[ad inLine] creatives]) {
-                    [self retrieveIconsFrom:&adCreative block:block creative:creative icons:&icons];
-                }
+        } else if ([ad inLine] != nil) {
+            for (HyBidVASTCreative *creative in [[ad inLine] creatives]) {
+                [self retrieveIconsFrom:&adCreative block:block creative:creative icons:&icons];
             }
         }
     }

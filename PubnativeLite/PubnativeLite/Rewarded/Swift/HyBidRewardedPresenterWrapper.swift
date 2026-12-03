@@ -29,6 +29,11 @@ class HyBidRewardedPresenterWrapper: NSObject, HyBidRewardedPresenterDelegate {
     func rewardedPresenterDidDismiss(_ rewardedPresenter: HyBidRewardedPresenter!) {
         parent?.rewardedPresenterDidDismiss(rewardedPresenter)
     }
+
+    @objc(rewardedPresenterDidDismissWithoutReward:)
+    func rewardedPresenterDidDismissWithoutReward(_ rewardedPresenter: HyBidRewardedPresenter!) {
+        parent?.rewardedPresenterDidDismissWithoutReward(rewardedPresenter)
+    }
     
     func rewardedPresenterDidFinish(_ rewardedPresenter: HyBidRewardedPresenter!) {
         parent?.rewardedPresenterDidFinish(rewardedPresenter)

@@ -29,5 +29,7 @@
 - (BOOL)hasTrackedCompanionClickEvent;
 - (BOOL)hasTrackedCompanionClick;
 - (HyBidEndCard *)endCard;
+// The ad already left the screen, so a close held for the SKOverlay presentation must not run when StoreKit answers
+- (void)dropCloseHeldForSKOverlayPresentation;
 
 @end

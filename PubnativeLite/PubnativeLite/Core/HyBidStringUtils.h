@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
                           characterSet:(NSCharacterSet * _Nullable)characterSet;
 + (nullable NSString *)safeAppendInValue:(id _Nullable)value
                               withString:(id _Nullable)string;
+// Replaces the [ERRORCODE] macro of a VAST Error URL with the code, in its plain and percent-encoded form.
++ (NSString *)errorURLByReplacingErrorCodeMacro:(NSString *)url withCode:(NSInteger)code;
 + (nullable NSString *)safeRegexReplaceInValue:(id _Nullable)value
                                        pattern:(id _Nullable)pattern
                                   withTemplate:(id _Nullable)templateString

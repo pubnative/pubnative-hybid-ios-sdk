@@ -46,6 +46,7 @@
     }
 
     HyBidVASTParserError *parserError = [HyBidVASTParserError initWithError: [NSError hyBidNullAd] errorTagURLs: localVASTModel.errors];
+    parserError.parserErrorType = HyBidVASTParserError_NoAdResponse;
     block(YES, parserError);
 }
 @end

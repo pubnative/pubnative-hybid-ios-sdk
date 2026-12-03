@@ -89,4 +89,11 @@
     }
 }
 
++ (NSString *)errorURLByReplacingErrorCodeMacro:(NSString *)url withCode:(NSInteger)code
+{
+    NSString *codeString = [NSString stringWithFormat:@"%ld", (long)code];
+    NSString *result = [url stringByReplacingOccurrencesOfString:@"[ERRORCODE]" withString:codeString];
+    return [result stringByReplacingOccurrencesOfString:@"%5BERRORCODE%5D" withString:codeString options:NSCaseInsensitiveSearch range:NSMakeRange(0, result.length)];
+}
+
 @end

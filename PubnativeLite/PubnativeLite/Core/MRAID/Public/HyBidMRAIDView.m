@@ -5,6 +5,7 @@
 //
 
 #import "HyBidMRAIDView.h"
+#import "HyBidMRAIDView+Internal.h"
 #import "HyBidAd+Internal.h"
 #import "PNLiteMRAIDOrientationProperties.h"
 #import "PNLiteMRAIDResizeProperties.h"
@@ -33,11 +34,13 @@
 #import "HyBidTimerState.h"
 #import "UIApplication+PNLiteTopViewController.h"
 #import "HyBidEndCardView.h"
+#import "HyBidEndCardView+Internal.h"
 #import "HyBidStoreKitUtils.h"
 #import "HyBidCustomClickUtil.h"
 #import "HyBidAutomaticClickTrackingUtil.h"
 #import "HyBidURLDriller.h"
 #import "HyBidOMIDAdSessionWrapper.h"
+#import "HyBidSKOverlayPresentationObserver.h"
 
 #define SYSTEM_VERSION_LESS_THAN(v)  ([[[UIDevice currentDevice] systemVersion] compare:v options:NSNumericSearch] == NSOrderedAscending)
 
@@ -57,7 +60,35 @@ typedef enum {
     PNLiteMRAIDStateHidden
 } PNLiteMRAIDState;
 
-@interface HyBidMRAIDView () <WKNavigationDelegate, WKUIDelegate, PNLiteMRAIDModalViewControllerDelegate, UIGestureRecognizerDelegate, HyBidContentInfoViewDelegate, HyBidSkipOverlayDelegate, HyBidInterruptionDelegate, HyBidURLRedirectorDelegate, HyBidEndCardViewDelegate, HyBidURLDrillerDelegate>
+// Sized to the root view, so UIKit lays it out after every root view size change (rotation, split view).
+// UIDeviceOrientationDidChangeNotification comes before that layout, so the root view still has its old size there.
+@interface HyBidMRAIDRootViewLayoutObserver : UIView
+
+@property (nonatomic, copy) void (^onLayout)(void);
+
+@end
+
+@implementation HyBidMRAIDRootViewLayoutObserver
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.onLayout) {
+        self.onLayout();
+    }
+}
+
+@end
+
+@interface HyBidMRAIDView () <WKNavigationDelegate, WKUIDelegate, PNLiteMRAIDModalViewControllerDelegate, UIGestureRecognizerDelegate, HyBidContentInfoViewDelegate, HyBidSkipOverlayDelegate, HyBidInterruptionDelegate, HyBidURLRedirectorDelegate, HyBidEndCardViewDelegate, HyBidURLDrillerDelegate, HyBidSKOverlayPresentationObserver>
 {
     PNLiteMRAIDState state;
     // This corresponds to the MRAID placement type.
@@ -82,6 +113,8 @@ typedef enum {
     
     PNLiteMRAIDParser *mraidParser;
     PNLiteMRAIDModalViewController *modalVC;
+    // YES from an interstitial expand until UIKit refuses its present, so a later show() can present the ad again.
+    BOOL modalVCPresentRequested;
     
     NSURL *baseURL;
     
@@ -97,6 +130,7 @@ typedef enum {
     HyBidCloseButton *closeButton;
 
     UIView *resizeView;
+    HyBidMRAIDRootViewLayoutObserver *resizeLayoutObserver;
     UIButton *resizeCloseRegion;
     
     UIView *contentInfoViewContainer;
@@ -116,6 +150,10 @@ typedef enum {
 
     CGFloat adWidth;
     CGFloat adHeight;
+
+    // The delay the native close timer counts down, kept across pauses. useCustomClose can change after the timer started.
+    BOOL closeTimerStarted;
+    NSInteger closeTimerDelay;
     
     // Params for exposedChange introduced with MRAID 3.0
     CGFloat exposedPercentage;
@@ -136,7 +174,11 @@ typedef enum {
 - (void)addCloseEventRegion;
 - (void)showResizeCloseRegion;
 - (void)removeResizeCloseRegion;
+- (void)removeResizeView;
+- (void)restoreDefaultFromResize;
+- (void)rootViewDidLayoutWhileResized;
 - (void)setResizeViewPosition;
+- (CGRect)resizeFrameInRootView;
 - (void)addContentInfoViewToView:(UIView *)view;
 
 
@@ -160,6 +202,8 @@ typedef enum {
 @property (nonatomic, strong) NSTimer *closeButtonOffsetTimer;
 @property (nonatomic, assign) NSTimeInterval closeButtonTimeElapsed;
 @property (nonatomic, strong) HyBidSkipOverlay *skipOverlay;
+@property (nonatomic, assign) BOOL isSKOverlayPresentationInFlight;
+@property (nonatomic, assign) BOOL isCloseHeldForSKOverlayPresentation;
 @property (nonatomic, assign) HyBidCountdownStyle countdownStyle;
 @property (nonatomic, strong) HyBidAd *ad;
 @property (nonatomic, assign) BOOL willShowFeedbackScreen;
@@ -177,6 +221,7 @@ typedef enum {
 @property (nonatomic, assign) NSTimeInterval storekitDelayTimeElapsed;
 @property (nonatomic, strong) NSDate *storekitDelayTimerStartDate;
 @property (nonatomic, assign) BOOL isTimerPaused;
+@property (nonatomic, assign) NSUInteger autoStoreKitTimerGeneration;
 @property (nonatomic, assign) BOOL isAutoStoreKit;
 @property (nonatomic, strong) NSTimer *clickThroughTimer;
 @property (nonatomic, assign) NSTimeInterval clickThroughTimerDelay;
@@ -508,6 +553,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 - (void)cancel {
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"cancel"];
     [self stopClickThroughTimer];
+    [self removingAutoStoreKitViewTimer];
     [self removeClickThroughTouchObserver];
 
     // Clean up webView to prevent callbacks to deallocated object
@@ -570,6 +616,8 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     
     closeButton = nil;
     resizeView = nil;
+    [resizeLayoutObserver removeFromSuperview];
+    resizeLayoutObserver = nil;
     resizeCloseRegion = nil;
     
     contentInfoViewContainer = nil;
@@ -588,8 +636,6 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     self.endCardView = nil;
     self.clickThrough = nil;
     [self removingAutoStoreKitViewTimer];
-    self.storekitDelayTimeElapsed = 0;
-    self.storekitDelayTimerStartDate = nil;
     self.vastEventProcessor = nil;
     [self removeView:self.watermarkView];
     self.watermarkView = nil;
@@ -823,7 +869,14 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 - (void)close {
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat: @"JS callback %@", NSStringFromSelector(_cmd)]];
     [self stopClickThroughTimer];
-    
+    [self removingAutoStoreKitViewTimer];
+
+    if (modalVC.isPresentingForOrientation) {
+        __weak typeof(self) weakSelf = self;
+        modalVC.afterOrientationRepresent = ^{ [weakSelf close]; };
+        return;
+    }
+
     if (self.shouldHandleInterruptions && !modalVC) {
         [[HyBidInterruptionHandler shared] deactivateContext:HyBidAdContextMraidView];
     }
@@ -849,6 +902,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     }
 
     if (modalVC) {
+        modalVC.delegate = nil;
         [self removeView: closeButton];
         [currentWebView removeFromSuperview];
         __weak typeof(self) weakSelf = self;
@@ -889,6 +943,9 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     [self addSubview:webView];
     [self setWebViewConstraintsInRelationWithView:self];
 
+    // An ad expanded from the resized state leaves its resize container in the root view, where it would keep catching taps over the app.
+    [self removeResizeView];
+
     if (!isInterstitial) {
         [self fireSizeChangeEvent];
     } else {
@@ -914,18 +971,20 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 // This is a helper method which is not part of the official MRAID API.
 - (void)closeFromResize {
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat: @"JS callback helper %@", NSStringFromSelector(_cmd)]];
-    [self removeResizeCloseRegion];
+    [self restoreDefaultFromResize];
+    if ([self.delegate respondsToSelector:@selector(mraidViewDidClose:)]) {
+        [self.delegate mraidViewDidClose:self];
+    }
+}
+
+- (void)restoreDefaultFromResize {
     state = PNLiteMRAIDStateDefault;
     [self fireStateChangeEvent];
     [webView removeFromSuperview];
     webView.frame = CGRectMake(0, 0, self.bounds.size.width, self.bounds.size.height);
     [self addSubview:webView];
-    [resizeView removeFromSuperview];
-    resizeView = nil;
+    [self removeResizeView];
     [self fireSizeChangeEvent];
-    if ([self.delegate respondsToSelector:@selector(mraidViewDidClose:)]) {
-        [self.delegate mraidViewDidClose:self];
-    }
     [self setWebViewConstraintsInRelationWithView:self];
 }
 
@@ -968,6 +1027,16 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 }
 
 - (void)expandCreative:(NSString *)urlString supportVerve:(BOOL)supportVerve {
+    // A shown interstitial stays in the default state, so a second expand would replace the modalVC on screen
+    // (show() twice, or a creative calling expand on a shown interstitial): the same controller presented twice, or the
+    // shown one left without a close button. The Verve expandable link opens in the shown ad's web view and gets its
+    // close button there. Checked first, so the skipped expand changes nothing, not even the size swap below.
+    // If UIKit refused the earlier present, nothing is on screen: let this show() build a new controller and present the ad.
+    if (isInterstitial && modalVC && (modalVCPresentRequested || modalVC.presentingViewController || modalVC.isBeingPresented)) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ignoring expand: the interstitial is already shown."];
+        return;
+    }
+
     UIInterfaceOrientation currentOrientation = [[UIApplication sharedApplication] statusBarOrientation];
     
     BOOL isLandscape = (currentOrientation == UIInterfaceOrientationLandscapeLeft) || (currentOrientation == UIInterfaceOrientationLandscapeRight);
@@ -995,8 +1064,8 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         // do nothing
         return;
     }
-    
-    modalVC = [[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:orientationProperties];
+
+    modalVC =[[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:orientationProperties];
     CGRect frame = self.frame;
     modalVC.view.frame = frame;
     modalVC.delegate = self;
@@ -1047,10 +1116,16 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         }
     }
     
+    PNLiteMRAIDModalViewController *expandingVC = modalVC;
     if ([self.delegate respondsToSelector:@selector(mraidViewWillExpand:)]) {
         [self.delegate mraidViewWillExpand:self];
     }
-    
+    if (modalVC != expandingVC) {
+        // The app closed the ad from mraidViewWillExpand: (close() cleared modalVC): don't expand a closed ad.
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ignoring expand: the ad was closed from mraidViewWillExpand:."];
+        return;
+    }
+
     [modalVC.view addSubview:currentWebView];
     
     if (modalVC.view != nil) {
@@ -1064,8 +1139,31 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         } else {
             modalVC.modalPresentationStyle = UIModalPresentationFullScreen;
         }
+        // Capture the controller now: close() can clear modalVC (or a new expand can replace it) before this block runs,
+        // and presenting nil or an already presented controller throws NSInvalidArgumentException.
+        PNLiteMRAIDModalViewController *modalVCToPresent = modalVC;
+        UIViewController *presenter = self.rootViewController;
+        modalVCPresentRequested = isInterstitial;
+        __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.rootViewController presentViewController:modalVC animated:NO completion:nil];
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !modalVCToPresent || modalVCToPresent != strongSelf->modalVC || !presenter || presenter == modalVCToPresent ||
+                modalVCToPresent.presentingViewController || modalVCToPresent.isBeingPresented) {
+                [HyBidLogger debugLogFromClass:NSStringFromClass([HyBidMRAIDView class]) fromMethod:@"expandCreative:supportVerve:" withMessage:@"Skipping present: the ad was closed or is already presented."];
+                return;
+            }
+            // UIKit refuses a present at once when the presenter already shows another controller (the app presented its
+            // own screen first) or is not in a window. It can also hold a present until a running transition ends: that
+            // present still lands, so a retry in the meantime must stay ignored.
+            UIViewController *alreadyPresented = presenter.presentedViewController;
+            BOOL presenterRefuses = (alreadyPresented && alreadyPresented != modalVCToPresent) || !presenter.viewIfLoaded.window;
+            __block BOOL presented = NO;
+            [presenter presentViewController:modalVCToPresent animated:NO completion:^{ presented = YES; }];
+            if (presenterRefuses && !presented && !modalVCToPresent.presentingViewController && !modalVCToPresent.isBeingPresented &&
+                modalVCToPresent == strongSelf->modalVC) {
+                [HyBidLogger debugLogFromClass:NSStringFromClass([HyBidMRAIDView class]) fromMethod:@"expandCreative:supportVerve:" withMessage:@"The present was refused: a later show() can present the ad again."];
+                strongSelf->modalVCPresentRequested = NO;
+            }
         });
     } else {
         // Turn off the warning about using a deprecated method.
@@ -1114,6 +1212,8 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         self.skipOverlay.touchSize = [self closeEventRegionTouchSize];
         [self.skipOverlay addSkipOverlayViewIn:modalVC.view delegate:self];
         if (hideCountdownForLandingPage) { [self.skipOverlay setHidden:YES]; }
+        // The countdown turns into the X, so during an SKOverlay presentation it is not drawn and does nothing
+        self.skipOverlay.inert = self.isSKOverlayPresentationInFlight;
     }
 }
 
@@ -1146,6 +1246,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 }
 
 - (void)notifyDelegateToNavigateToURL:(NSURL *)url {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     if (![self.delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) {
         return;
     }
@@ -1154,6 +1255,10 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 }
 
 - (void)open:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) {
+        startedFromTap = NO;
+        return;
+    }
     if(!bonafideTapObserved && PNLite_SUPPRESS_BANNER_AUTO_REDIRECT) {
         [HyBidLogger infoLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Suppressing an attempt to programmatically call mraid.open() when no UI touch event exists."];
         return;  // ignore programmatic touches (taps)
@@ -1186,6 +1291,10 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     // Avoid opening multiple Store ViewControllers
     if ([HyBidSKAdNetworkViewController.shared isSKProductViewControllerPresented]) {
         [HyBidLogger infoLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Suppressing an attempt to manual/auto click when task is not finished yet"];
+        // Same values as the request openAppStoreWithAppID: sends for this click
+        [HyBidSKAdNetworkViewController.shared reportSuppressedClickWithAdFormat:isInterstitial ? HyBidReportingAdFormat.FULLSCREEN : HyBidReportingAdFormat.BANNER
+                                                              isAutoStoreKitView:NO
+                                                                              ad:self.ad];
         startedFromTap = NO;
         return;
     }
@@ -1291,16 +1400,14 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     // If our delegate doesn't respond to the mraidViewShouldResizeToPosition:allowOffscreen: message,
     // then we can't do anything. We need help from the app here.
     if (![self.delegate respondsToSelector:@selector(mraidViewShouldResize:toPosition:allowOffscreen:)]) {
+        [self fireErrorEventWithAction:@"resize" message:@"Resize is not supported by this container."];
         return;
     }
     
-    CGRect resizeFrame = CGRectMake(resizeProperties.offsetX, resizeProperties.offsetY, resizeProperties.width, resizeProperties.height);
-    // The offset of the resize frame is relative to the origin of the default banner.
-    CGPoint bannerOriginInRootView = [self.rootViewController.view convertPoint:CGPointZero fromView:self];
-    resizeFrame.origin.x += bannerOriginInRootView.x;
-    resizeFrame.origin.y += bannerOriginInRootView.y;
-    
+    CGRect resizeFrame = [self resizeFrameInRootView];
+
     if (![self.delegate mraidViewShouldResize:self toPosition:resizeFrame allowOffscreen:resizeProperties.allowOffscreen]) {
+        [self fireErrorEventWithAction:@"resize" message:@"Resize was refused by the container."];
         return;
     }
     
@@ -1315,6 +1422,13 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         [self addMediationWatermarkView:resizeView];
         [self addContentInfoViewToView:webView];
         [self.rootViewController.view addSubview:resizeView];
+
+        resizeLayoutObserver = [[HyBidMRAIDRootViewLayoutObserver alloc] initWithFrame:self.rootViewController.view.bounds];
+        __weak typeof(self) weakSelf = self;
+        resizeLayoutObserver.onLayout = ^{
+            [weakSelf rootViewDidLayoutWhileResized];
+        };
+        [self.rootViewController.view insertSubview:resizeLayoutObserver belowSubview:resizeView];
     }
     
     resizeView.frame = resizeFrame;
@@ -1322,6 +1436,27 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     [self showResizeCloseRegion];
     [self fireSizeChangeEvent];
     [self setWebViewConstraintsInRelationWithView:resizeView];
+}
+
+- (CGRect)resizeFrameInRootView {
+    CGRect frame = CGRectMake(resizeProperties.offsetX, resizeProperties.offsetY, resizeProperties.width, resizeProperties.height);
+    // The offset of the resize frame is relative to the origin of the default banner.
+    CGPoint bannerOriginInRootView = [self.rootViewController.view convertPoint:CGPointZero fromView:self];
+    frame.origin.x += bannerOriginInRootView.x;
+    frame.origin.y += bannerOriginInRootView.y;
+    // With allowOffscreen false MRAID wants the container to move the ad on screen, not refuse it.
+    // The webview is pinned to the resize view's safe area, so the frame is moved inside the root view's
+    // safe area; under the home indicator or status bar the creative would be cut while told its full size.
+    // A frame bigger than that area can't be moved, so it is returned as is and the delegate decides.
+    // This also runs on relayout, where setResizeViewPosition goes back to default if the frame no longer fits.
+    UIView *rootView = self.rootViewController.view;
+    CGRect area = UIEdgeInsetsInsetRect(rootView.bounds, rootView.safeAreaInsets);
+    if (resizeProperties.allowOffscreen || CGRectGetWidth(frame) > CGRectGetWidth(area) || CGRectGetHeight(frame) > CGRectGetHeight(area)) {
+        return frame;
+    }
+    frame.origin.x = MIN(MAX(CGRectGetMinX(frame), CGRectGetMinX(area)), CGRectGetMaxX(area) - CGRectGetWidth(frame));
+    frame.origin.y = MIN(MAX(CGRectGetMinY(frame), CGRectGetMinY(area)), CGRectGetMaxY(area) - CGRectGetHeight(frame));
+    return frame;
 }
 
 - (void)setOrientationProperties:(NSDictionary *)properties; {
@@ -1451,6 +1586,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     } else {
         self.nativeCloseButtonDelay = [[HyBidSkipOffset alloc] initWithOffset:[[NSNumber alloc] initWithFloat:remaningSeconds] isCustom:YES];
         self.closeButtonTimeElapsed = 0;
+        closeTimerStarted = NO;
     }
     [self invalidateCloseButtonOffsetTimer];
     [self.skipOverlay removeFromSuperview];
@@ -1479,6 +1615,46 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
                 break;
         }
     });
+}
+
+// The Verve expandable page replaces the creative, so its own close is gone and the host must supply one (MRAID 3.0 §5.8).
+// A rewarded ad keeps the rest of its skip countdown, the page neither restarts nor skips it. A close already on screen stays.
+// The overlay stays even after its countdown has ended (remaining time -1), it then shows the skip or close button, not a plain X.
+// With useCustomClose the timer that runs is the native close delay (15 s by default), not the rewarded skip offset, so the
+// page keeps the rest of that one. A Verve tap never makes the user wait longer than the plain ad.
+- (void)showCloseButtonForVervePage {
+    BOOL nativeCloseDelayRuns = useCustomClose;
+    useCustomClose = NO;
+    obtainedUseCustomCloseValue = YES;
+    // A landing-page ad hides its countdown, the Verve page shows it.
+    hideCountdownForLandingPage = NO;
+    if (self.isRewarded && closeButton.superview == nil) {
+        if (self.skipOverlay.superview != nil) {
+            [self.skipOverlay setHidden:NO];
+            return;
+        }
+        NSInteger delayInForce = self->_skipOffset;
+        if (closeTimerStarted) {
+            delayInForce = closeTimerDelay;
+        } else if (nativeCloseDelayRuns) {
+            // The show() close setup hasn't started the native close timer yet.
+            delayInForce = [self.nativeCloseButtonDelay.offset integerValue];
+        }
+        // The close timer adds whole seconds, so the cast drops nothing.
+        NSInteger remainingSeconds = delayInForce - (NSInteger)self.closeButtonTimeElapsed;
+        if (remainingSeconds > 0) {
+            // useCustomClose took the countdown off the screen, the rest of it runs on the page.
+            [self invalidateCloseButtonOffsetTimer];
+            self->_skipOffset = remainingSeconds;
+            self.skipOverlay = nil;
+            [self addSkipOverlay];
+            return;
+        }
+    }
+    // The show() close setup can still be waiting for the useCustomClose value, it would put a countdown over this X.
+    adNeedsSkipOverlay = NO;
+    [self invalidateCloseButtonOffsetTimer];
+    [self addCloseEventRegion];
 }
 
 - (void)showCloseButtonForLandingPage {
@@ -1583,6 +1759,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         closeButton = [[HyBidCloseButton alloc] initWithRootView:modalVC.view action:@selector(close) target:self ad:self.ad];
         closeButton.touchSize = [self closeEventRegionTouchSize];
         [closeButton setTag:HYBID_MRAID_CLOSE_BUTTON_TAG];
+        closeButton.inert = self.isSKOverlayPresentationInFlight;
     }
 }
 
@@ -1651,7 +1828,7 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 - (void)showResizeCloseRegion {
     if (!resizeCloseRegion) {
         resizeCloseRegion = [UIButton buttonWithType:UIButtonTypeCustom];
-        resizeCloseRegion.frame = CGRectMake(0, 0, buttonSize.width, buttonSize.height);
+        resizeCloseRegion.frame = CGRectMake(0, 0, kMRAIDCloseEventRegionSize, kMRAIDCloseEventRegionSize);
         resizeCloseRegion.backgroundColor = [UIColor clearColor];
         [resizeCloseRegion addTarget:self action:@selector(closeFromResize) forControlEvents:UIControlEventTouchUpInside];
         [resizeView addSubview:resizeCloseRegion];
@@ -1711,6 +1888,14 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
     }
 }
 
+- (void)removeResizeView {
+    [self removeResizeCloseRegion];
+    [resizeView removeFromSuperview];
+    resizeView = nil;
+    [resizeLayoutObserver removeFromSuperview];
+    resizeLayoutObserver = nil;
+}
+
 - (void)removeView: (UIView*) view {
     if(view){
         [view removeFromSuperview];
@@ -1729,13 +1914,29 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
 - (void)setResizeViewPosition {
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat: @"%@", NSStringFromSelector(_cmd)]];
     CGRect oldResizeFrame = resizeView.frame;
-    CGRect newResizeFrame = CGRectMake(resizeProperties.offsetX, resizeProperties.offsetY, resizeProperties.width, resizeProperties.height);
-    // The offset of the resize frame is relative to the origin of the default banner.
-    CGPoint bannerOriginInRootView = [self.rootViewController.view convertPoint:CGPointZero fromView:self];
-    newResizeFrame.origin.x += bannerOriginInRootView.x;
-    newResizeFrame.origin.y += bannerOriginInRootView.y;
+    CGRect newResizeFrame = [self resizeFrameInRootView];
+    // After a rotation the frame may no longer fit. With allowOffscreen false the ad and its close region
+    // would end up off screen, so the delegate is asked again and a refused frame goes back to default.
+    if ([self.delegate respondsToSelector:@selector(mraidViewShouldResize:toPosition:allowOffscreen:)] &&
+        ![self.delegate mraidViewShouldResize:self toPosition:newResizeFrame allowOffscreen:resizeProperties.allowOffscreen]) {
+        [self restoreDefaultFromResize];
+        [self fireErrorEventWithAction:@"resize" message:@"Resize was refused by the container."];
+        return;
+    }
     if (!CGRectEqualToRect(oldResizeFrame, newResizeFrame)) {
         resizeView.frame = newResizeFrame;
+    }
+}
+
+- (void)rootViewDidLayoutWhileResized {
+    if (state != PNLiteMRAIDStateResized) {
+        return;
+    }
+    [self setMaxSize];
+    [self setResizeViewPosition];
+    // A refused frame has already gone back to default and fired its own events.
+    if (state == PNLiteMRAIDStateResized) {
+        [self fireSizeChangeEvent];
     }
 }
 
@@ -1774,6 +1975,8 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
         }
     }
     
+    closeTimerStarted = YES;
+    closeTimerDelay = [closeButtonDelay.offset integerValue];
     if(([closeButtonDelay.offset intValue] - self.closeButtonTimeElapsed) <= 0){
         [self addCloseEventRegion];
         return;
@@ -2138,7 +2341,13 @@ shouldHandleInterruptions:(BOOL)shouldHandleInterruptions {
                         && self.isViewable) {
                         [self expand:absUrlString supportVerve:YES];
                         if(isInterstitial){
-                            [self determineUseCustomCloseBehaviourWith:self.nativeCloseButtonDelay showSkipOverlay:NO];
+                            [self showCloseButtonForVervePage];
+                            // A target="_blank" link would go to createWebViewWithConfiguration:, which hands it to the browser.
+                            if (!navigationAction.targetFrame.isMainFrame) {
+                                [currentWebView loadRequest:navigationAction.request];
+                                decisionHandler(WKNavigationActionPolicyCancel);
+                                return;
+                            }
                         }
                     } else if ([absUrlString containsString:@"https://feedback.verve.com"]){
                         if ([absUrlString containsString:@"close"]) {
@@ -2255,6 +2464,36 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:[NSString stringWithFormat: @"%@", NSStringFromSelector(_cmd)]];
     [self setScreenSize];
     [self fireSizeChangeEvent];
+}
+
+- (void)mraidModalViewControllerDidDismiss:(PNLiteMRAIDModalViewController *)modalViewController {
+    if (modalViewController != modalVC) { return; }
+    [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ad dismissed from outside the SDK, closing it."];
+    [self closeAdRemovedByApp];
+}
+
+- (void)closeAdRemovedByApp {
+    modalVC.delegate = nil;
+    modalVC = nil;
+    _closedByApp = YES;
+    // The app already took the ad away, so no close held for the SKOverlay presentation may run when StoreKit answers (VMI-1930)
+    self.isCloseHeldForSKOverlayPresentation = NO;
+    [self.endCardView dropCloseHeldForSKOverlayPresentation];
+    [self close];
+}
+
+- (BOOL)hasAdLeftScreen {
+    if (!modalVC || modalVC.isRepresentingForOrientation) { return NO; }
+    return modalVC.viewIfLoaded.window == nil && modalVC.presentedViewController == nil;
+}
+
+- (BOOL)closeIfAdLeftScreen {
+    if (![self hasAdLeftScreen]) { return NO; }
+    [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ad is no longer on screen, closing it."];
+    PNLiteMRAIDModalViewController *removedVC = modalVC;
+    [self closeAdRemovedByApp];
+    [removedVC.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+    return YES;
 }
 
 #pragma mark - internal helper methods
@@ -2377,8 +2616,22 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     NSString *command = [commandDict valueForKey:@"command"];
     NSObject *paramObj = [commandDict valueForKey:@"paramObj"];
     
+    // The ad is closing, so open, playVideo, storePicture and the like must not run
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     if ([command isEqualToString:@"expand:"]) {
-        command = @"expand:supportVerve:";
+        // MRAID expand is for inline ads and mraid.js drops it on interstitials. A raw mraid://expand from an interstitial
+        // would put the ad on screen before show(). Called directly because performSelector: has no argument for supportVerve.
+        if (!isInterstitial) {
+            [self expand:(NSString *)paramObj supportVerve:NO];
+        }
+        return;
+    }
+    // StoreKit cannot cancel the overlay it is presenting, so the ad closes once StoreKit answered
+    if ([command isEqualToString:@"close"] && self.isSKOverlayPresentationInFlight) {
+        self.isCloseHeldForSKOverlayPresentation = YES;
+        // A page still loading would open over the app while the close waits
+        [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
+        return;
     }
     SEL selector = NSSelectorFromString(command);
     
@@ -2551,7 +2804,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         self.autoStoreKitDelayTimer = nil;
     }
     
+    NSUInteger generation = self.autoStoreKitTimerGeneration;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != self.autoStoreKitTimerGeneration) { return; }
         NSInteger delay = [HyBidSKAdNetworkViewController getStorekitAutoCloseDelayWithAd:self.ad];
         self.autoStoreKitDelayTimer = [NSTimer scheduledTimerWithTimeInterval:delay
                                                                        target:self
@@ -2639,9 +2894,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 }
 
 - (void)triggerClickThrough {
-    BOOL shouldNavigate = hasBeenTouched && !self.clickThroughDestinationOpened && ![self isAutoClickSuppressed] && self.clickThrough != nil;
+    BOOL shouldNavigate = hasBeenTouched && !self.clickThroughDestinationOpened && ![self isAutoClickSuppressed] && self.clickThrough != nil
+        && ![self isCreativeClickIgnoredWhileCloseIsHeld];
     [self stopClickThroughTimer];
-    if (!shouldNavigate) {
+    if (!shouldNavigate || [self closeIfAdLeftScreen]) {
         return;
     }
 
@@ -2661,7 +2917,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     if (self.storekitDelayTimeElapsed > 0 && self.isTimerPaused) {
         NSTimeInterval remainingTime = [HyBidSKAdNetworkViewController getStorekitAutoCloseDelayWithAd:self.ad] - self.storekitDelayTimeElapsed;
         if (remainingTime > 0) {
+            NSUInteger generation = self.autoStoreKitTimerGeneration;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation != self.autoStoreKitTimerGeneration) { return; }
                 self.autoStoreKitDelayTimer = [NSTimer scheduledTimerWithTimeInterval:remainingTime
                                                                                target:self
                                                                              selector:@selector(triggerAutoStorekitView)
@@ -2684,6 +2942,12 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 }
 
 - (void)triggerAutoStorekitView {
+    if (!modalVC || [self closeIfAdLeftScreen]) { return; }
+    // The ad is closing once StoreKit answers (VMI-1930), so the SDK's own App Store page must not open over the app
+    if (self.isCloseHeldForSKOverlayPresentation) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Not opening the App Store page: the ad's close waits for the SKOverlay presentation."];
+        return;
+    }
     HyBidSkAdNetworkModel *skAdNetworkModel = self.ad.isUsingOpenRTB ? [self.ad getOpenRTBSkAdNetworkModel] : [self.ad getSkAdNetworkModel];
     NSMutableDictionary* productParams = [[skAdNetworkModel getStoreKitParameters] mutableCopy];
     
@@ -2708,6 +2972,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         [self.autoStoreKitDelayTimer invalidate];
     }
     self.autoStoreKitDelayTimer = nil;
+    self.autoStoreKitTimerGeneration++;
+    self.isTimerPaused = NO;
+    self.storekitDelayTimeElapsed = 0;
+    self.storekitDelayTimerStartDate = nil;
 }
 
 - (void)trackClickForAutoStoreKitViewWith:(HyBidStorekitAutomaticClickType)clickType {
@@ -2755,6 +3023,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 }
 
 - (BOOL)openBrowserWithURLString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return NO; }
     if (![self.serviceDelegate respondsToSelector:@selector(mraidServiceOpenBrowserWithUrlString:)]) {
         return NO;
     }
@@ -2854,6 +3123,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [self invokeDidPresentCustomEndCard];
     [self removingAutoStoreKitViewTimer];
 }
+- (void)endCardViewWillClose {
+    modalVC.delegate = nil;
+}
+
 - (void)endCardViewCloseButtonTapped {
     [self close];
 }
@@ -2896,10 +3169,31 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 #pragma mark - HyBidSKOverlayDelegate
 
 - (void)skOverlayDidShowOnCreative:(BOOL)isFirstPresentation {
+    // Rewarded MRAID follows the overlay only to hide its X; it does not count an SKOverlay click (VMI-1944)
+    if (self.isRewarded) { return; }
     HyBidSkAdNetworkModel* skAdNetworkModel = [self.ad getSkAdNetworkModel];
     if (!isInterstitial || [skAdNetworkModel.productParameters objectForKey:HyBidSKAdNetworkParameter.click] == [NSNull null] || ![[skAdNetworkModel.productParameters objectForKey:HyBidSKAdNetworkParameter.click] boolValue]) { return; }
     
     [self trackClickForSKOverlayWithClickType: HyBidSKOverlayAutomaticCLickVideo isFirstPresentation:isFirstPresentation];
+}
+
+// The creative asked to close and the close waits for StoreKit, so nothing the creative opens counts as a click.
+// The SKOverlay automatic click still counts: the close waits so the overlay shows first and keeps that click.
+- (BOOL)isCreativeClickIgnoredWhileCloseIsHeld {
+    if (!self.isCloseHeldForSKOverlayPresentation) { return NO; }
+    [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ignoring a creative click: the creative's close waits for the SKOverlay presentation."];
+    return YES;
+}
+
+- (void)skOverlayPresentationInFlightDidChange:(BOOL)isInFlight {
+    self.isSKOverlayPresentationInFlight = isInFlight;
+    // Not drawn and inert rather than hidden: a hidden X lets the tap reach the creative, which can count a click
+    closeButton.inert = isInFlight;
+    self.skipOverlay.inert = isInFlight;
+    if (!isInFlight && self.isCloseHeldForSKOverlayPresentation) {
+        self.isCloseHeldForSKOverlayPresentation = NO;
+        [self close];
+    }
 }
 
 #pragma mark - Watermark

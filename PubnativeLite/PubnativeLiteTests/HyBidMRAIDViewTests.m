@@ -10,9 +10,11 @@
 #import <OCMockito/OCMockito.h>
 #import <OCHamcrest/OCHamcrest.h>
 #import <WebKit/WebKit.h>
+#import <JavaScriptCore/JavaScriptCore.h>
 #import <UIKit/UIKit.h>
 #import "HyBidAd+Internal.h"
 #import "HyBidMRAIDView.h"
+#import "PNLiteMRAIDBannerPresenter.h"
 #import "HyBidMRAIDServiceProvider.h"
 #import "HyBidMRAIDServiceDelegate.h"
 #import "HyBidEndCardView.h"
@@ -23,8 +25,18 @@
 #import "HyBidSkAdNetworkModel.h"
 #import "HyBidSKAdNetworkParameter.h"
 #import "HyBidVASTEventProcessor.h"
+#import "PNLiteMRAIDModalViewController.h"
+#import "PNLiteMRAIDOrientationProperties.h"
+#import "HyBidMRAIDView+Internal.h"
+#import "HyBidRewardedPresenter+Internal.h"
+#import "HyBidMRAIDRewardedPresenter.h"
+#import "PNLiteMRAIDInterstitialPresenter.h"
+#import "HyBidSkipOverlay.h"
+#import "PNLiteRewardedPresenterDecorator.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "PNLiteLocationManager.h"
+#import "HyBidSKOverlayPresentationObserver.h"
 #import <CoreLocation/CoreLocation.h>
 
 #if __has_include(<HyBid/HyBid-Swift.h>)
@@ -56,11 +68,19 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 - (void)cleanupWebViewPart2;
 - (void)cancel;
 - (void)close;
+- (void)expand:(NSString *)urlString supportVerve:(BOOL)supportVerve;
 - (void)skipTimerCompleted;
 - (void)addSkipOverlay;
 - (NSString *)enforceInlineVideoPlaybackForBannerHtml:(NSString *)html;
 + (NSString *)resolvedExpandURLString:(NSString *)urlString withBaseURL:(NSURL *)expandBaseURL;
 - (void)setClickThroughTimer;
+- (void)setAutoStoreKitViewTimer;
+- (void)pauseAutoStorekitViewTimer;
+- (void)adHasFocus;
+- (void)adHasNoFocus;
+- (void)triggerAutoStorekitView;
+- (void)endCardViewDidDisplay;
+- (void)mraidModalViewControllerDidDismiss:(PNLiteMRAIDModalViewController *)modalViewController;
 - (void)triggerClickThrough;
 - (void)stopClickThroughTimer;
 - (void)pauseClickThroughTimer;
@@ -77,6 +97,15 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 - (void)clickThroughDestinationDidOpen;
 - (BOOL)openAppStoreWithAppID:(NSString *)urlString;
 - (void)setLocation;
+- (void)resize;
+- (void)setResizeProperties:(NSDictionary *)properties;
+@end
+
+@interface PNLiteMRAIDModalViewController (Testing)
+- (void)representFromViewController:(UIViewController *)presentingVC;
+@end
+
+@interface HyBidMRAIDRewardedPresenter (Testing) <HyBidMRAIDViewDelegate>
 @end
 
 @protocol HyBidMRAIDViewDelegate;
@@ -106,7 +135,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 @end
 
 /// Modal VC that invokes the dismiss completion block immediately so close()'s deactivate-in-completion path is run and testable.
-@interface MockModalVCInvokesCompletion : UIViewController
+@interface MockModalVCInvokesCompletion : PNLiteMRAIDModalViewController
 @end
 @implementation MockModalVCInvokesCompletion
 - (void)dismissViewControllerAnimated:(BOOL)flag completion:(void (^)(void))completion {
@@ -117,6 +146,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 @interface HyBidCapturingWebView : WKWebView
 @property (nonatomic, copy) NSString *lastEvaluatedJavaScript;
 @property (nonatomic, assign) NSInteger evaluateJavaScriptCallCount;
+@property (nonatomic, strong) NSMutableArray<NSString *> *evaluatedJavaScripts;
 @end
 
 @implementation HyBidCapturingWebView
@@ -124,6 +154,10 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 - (void)evaluateJavaScript:(NSString *)javaScriptString completionHandler:(void (^)(id, NSError *))completionHandler {
     self.lastEvaluatedJavaScript = javaScriptString;
     self.evaluateJavaScriptCallCount += 1;
+    if (!self.evaluatedJavaScripts) {
+        self.evaluatedJavaScripts = [NSMutableArray array];
+    }
+    [self.evaluatedJavaScripts addObject:javaScriptString];
     if (completionHandler) {
         completionHandler(nil, nil);
     }
@@ -131,8 +165,26 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
  
 @end
 
+/// Lets every mraid.resize() through so the resize close region gets laid out.
+@interface AllowResizeMRAIDViewDelegate : NSObject <HyBidMRAIDViewDelegate>
+@end
+@implementation AllowResizeMRAIDViewDelegate
+- (BOOL)mraidViewShouldResize:(HyBidMRAIDView *)mraidView toPosition:(CGRect)position allowOffscreen:(BOOL)allowOffscreen {
+    return YES;
+}
+@end
+
+/// Closes the ad from mraidViewWillExpand:, before the expand queues its present.
+@interface CloseOnWillExpandMRAIDViewDelegate : NSObject <HyBidMRAIDViewDelegate>
+@end
+@implementation CloseOnWillExpandMRAIDViewDelegate
+- (void)mraidViewWillExpand:(HyBidMRAIDView *)mraidView {
+    [mraidView close];
+}
+@end
+
 /// Modal VC that does not respond to dismissViewControllerAnimated:completion: so close() takes the legacy path (dismissModalViewControllerAnimated + deactivate).
-@interface LegacyMockModalVC : UIViewController
+@interface LegacyMockModalVC : PNLiteMRAIDModalViewController
 @end
 @implementation LegacyMockModalVC
 - (BOOL)respondsToSelector:(SEL)aSelector {
@@ -143,6 +195,71 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)dismissModalViewControllerAnimated:(BOOL)animated { /* no-op for test */ }
 #pragma clang diagnostic pop
+@end
+
+/// Presents without UIKit so the presented controller stays a test double.
+@interface HyBidTestPresenterVC : UIViewController
+@property (nonatomic, strong) UIViewController *stubbedPresentedViewController;
+@property (nonatomic, assign) BOOL refusesPresentation;
+@property (nonatomic, assign) NSUInteger presentCount;
+@property (nonatomic, assign) BOOL holdsPresentCompletion;
+@property (nonatomic, copy) void (^heldPresentCompletion)(void);
+@end
+@implementation HyBidTestPresenterVC
+- (UIViewController *)presentedViewController { return self.stubbedPresentedViewController; }
+- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    self.presentCount++;
+    if (self.refusesPresentation) { return; }
+    self.stubbedPresentedViewController = viewControllerToPresent;
+    if ([viewControllerToPresent respondsToSelector:NSSelectorFromString(@"setStubbedPresentingViewController:")]) {
+        [viewControllerToPresent setValue:self forKey:@"stubbedPresentingViewController"];
+    }
+    if (self.holdsPresentCompletion) {
+        self.heldPresentCompletion = completion;
+        return;
+    }
+    if (completion) { completion(); }
+}
+@end
+
+/// Lets a test choose what isBeingDismissed, presentedViewController and presentingViewController report; UIKit only sets them during real presentations.
+/// Dismissing it works like UIKit: a controller presented over it is dismissed instead of it; otherwise it runs viewDidDisappear: and leaves its presenter.
+@interface HyBidTestDismissibleModalVC : PNLiteMRAIDModalViewController
+@property (nonatomic, assign) BOOL stubbedBeingDismissed;
+@property (nonatomic, assign) BOOL stubbedBeingPresented;
+@property (nonatomic, strong) UIViewController *stubbedPresentedViewController;
+@property (nonatomic, strong) UIViewController *stubbedPresentingViewController;
+@end
+@implementation HyBidTestDismissibleModalVC
+- (BOOL)isBeingDismissed { return self.stubbedBeingDismissed; }
+- (BOOL)isBeingPresented { return self.stubbedBeingPresented; }
+- (UIViewController *)presentedViewController { return self.stubbedPresentedViewController; }
+- (UIViewController *)presentingViewController { return self.stubbedPresentingViewController; }
+- (void)dismissViewControllerAnimated:(BOOL)flag completion:(void (^)(void))completion {
+    if (self.stubbedPresentedViewController) {
+        self.stubbedPresentedViewController = nil;
+    } else {
+        self.stubbedBeingDismissed = YES;
+        [self viewDidDisappear:flag];
+        self.stubbedBeingDismissed = NO;
+        if ([self.stubbedPresentingViewController isKindOfClass:[HyBidTestPresenterVC class]]) {
+            ((HyBidTestPresenterVC *)self.stubbedPresentingViewController).stubbedPresentedViewController = nil;
+        }
+        self.stubbedPresentingViewController = nil;
+    }
+    if (completion) { completion(); }
+}
+@end
+
+/// Records loadRequest: instead of loading, so a test can check what the SDK loads without WebKit calling back later.
+@interface HyBidTestRecordingWebView : WKWebView
+@property (nonatomic, strong) NSURLRequest *loadedRequest;
+@end
+@implementation HyBidTestRecordingWebView
+- (WKNavigation *)loadRequest:(NSURLRequest *)request {
+    self.loadedRequest = request;
+    return nil;
+}
 @end
 
 static id gMockInterruptionHandlerForClose = nil;
@@ -508,6 +625,50 @@ static NSInteger const HyBidMRAIDViewTestsStateDefault = 1;
     [self assertDecisionHandlerCalledOnceWithExpectedPolicy:WKNavigationActionPolicyCancel block:^(void (^decisionHandler)(WKNavigationActionPolicy)) {
         [view webView:wv decidePolicyForNavigationAction:action decisionHandler:decisionHandler];
     }];
+}
+
+- (void)sendMRAIDCommand:(NSString *)command toView:(HyBidMRAIDView *)view {
+    WKNavigationAction *action = [self mockNavigationActionWithURL:[NSURL URLWithString:command]
+                                                   navigationType:WKNavigationTypeLinkActivated];
+    [view webView:[self currentWebViewFromView:view] decidePolicyForNavigationAction:action decisionHandler:^(WKNavigationActionPolicy policy) {}];
+}
+
+- (UIButton *)resizeCloseRegionOfView:(HyBidMRAIDView *)view inRootView:(UIView *)rootView {
+    for (UIView *container in rootView.subviews) {
+        for (UIView *subview in container.subviews) {
+            if ([subview isKindOfClass:[UIButton class]] &&
+                [[(UIButton *)subview actionsForTarget:view forControlEvent:UIControlEventTouchUpInside] containsObject:@"closeFromResize"]) {
+                return (UIButton *)subview;
+            }
+        }
+    }
+    return nil;
+}
+
+// VMI-1801: MRAID 3.0 requires a 50x50 close event region on a resized ad, whatever the touch-size keys say.
+- (void)test_resize_closeRegionIs50x50AndIgnoresTheTouchSizeKeys {
+    id ad = [self mockAdForMRAIDView];
+    [given([ad closeButtonTouchSize]) willReturn:@100];
+    [given([ad closeButtonInitialTouchSize]) willReturn:@1];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>"
+                                                  isInterstitial:NO
+                                                       isEndcard:NO
+                                                          withAd:ad];
+    AllowResizeMRAIDViewDelegate *delegate = [[AllowResizeMRAIDViewDelegate alloc] init];
+    view.delegate = delegate;
+    UIViewController *rootVC = self.testWindow.rootViewController;
+    view.rootViewController = rootVC;
+    [view oneFingerOneTap];
+
+    [self sendMRAIDCommand:@"mraid://setResizeProperties?width=300&height=250&offsetX=0&offsetY=0&customClosePosition=top-right&allowOffscreen=true" toView:view];
+    [self sendMRAIDCommand:@"mraid://resize" toView:view];
+
+    UIButton *closeRegion = [self resizeCloseRegionOfView:view inRootView:rootVC.view];
+    XCTAssertNotNil(closeRegion);
+    XCTAssertTrue(CGSizeEqualToSize(closeRegion.frame.size, CGSizeMake(50, 50)), @"%@", NSStringFromCGSize(closeRegion.frame.size));
+    XCTAssertEqual(CGRectGetMaxX(closeRegion.frame), 300, @"still pinned to the top-right corner");
+    XCTAssertEqual(CGRectGetMinY(closeRegion.frame), 0);
+    [closeRegion.superview removeFromSuperview];
 }
 
 - (void)test_webView_decidePolicy_httpLinkActivated_allowsAndCallsDecisionHandlerOnce {
@@ -1167,6 +1328,595 @@ static int32_t HyBid_Test_commandTypeWithText(id self, SEL _cmd, NSString *text)
     } @finally {
         HyBidUnswizzleInterruptionHandlerSharedForClose();
     }
+}
+
+#pragma mark - AutoStoreKit timer after the ad is closed (VMI-1825)
+
+static NSInteger const HyBidMRAIDViewTestsStateExpanded = 2;
+static NSInteger const HyBidMRAIDViewTestsStateHidden = 4;
+
+- (HyBidMRAIDView *)makeShownInterstitialWithAutoStoreKitAd:(HyBidAd *)ad {
+    [given([ad sdkAutoStorekitEnabled]) willReturn:@YES];
+    [given([ad sdkAutoStorekitDelay]) willReturn:@10];
+    HyBidMRAIDView *view = [self makeRawMRAIDView];
+    [view setValue:ad forKey:@"ad"];
+    [view setValue:@YES forKey:@"isInterstitial"];
+    [view setValue:[[MockModalVCInvokesCompletion alloc] init] forKey:@"modalVC"];
+    [view setValue:@(HyBidMRAIDViewTestsStateExpanded) forKey:@"state"];
+    return view;
+}
+
+- (HyBidMRAIDView *)makeShownInterstitialWithAutoStoreKit {
+    return [self makeShownInterstitialWithAutoStoreKitAd:[self mockAdForMRAIDView]];
+}
+
+/// The timer is scheduled asynchronously on the main queue; this waits until that block has run.
+- (void)drainMainQueue {
+    XCTestExpectation *drained = [self expectationWithDescription:@"main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+    // Slow CI runners can keep the main queue busy for many seconds (WebKit process launches), the wait still ends as soon as the block runs
+    [self waitForExpectations:@[drained] timeout:30];
+}
+
+- (NSTimer *)startAutoStoreKitTimerOnView:(HyBidMRAIDView *)view {
+    [view setAutoStoreKitViewTimer];
+    [self drainMainQueue];
+    NSTimer *timer = [view valueForKey:@"autoStoreKitDelayTimer"];
+    XCTAssertTrue(timer.isValid, @"precondition: the AutoStoreKit timer runs while the ad is shown");
+    return timer;
+}
+
+- (void)assertNoRunningAutoStoreKitTimerOnView:(HyBidMRAIDView *)view {
+    NSTimer *timer = [view valueForKey:@"autoStoreKitDelayTimer"];
+    XCTAssertFalse(timer.isValid, @"no AutoStoreKit timer may run once the ad is gone");
+}
+
+- (void)test_close_invalidatesRunningAutoStoreKitTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    NSTimer *timer = [self startAutoStoreKitTimerOnView:view];
+
+    [view close];
+
+    XCTAssertFalse(timer.isValid);
+    XCTAssertNil([view valueForKey:@"autoStoreKitDelayTimer"]);
+}
+
+- (void)test_close_inHiddenState_invalidatesRunningAutoStoreKitTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    NSTimer *timer = [self startAutoStoreKitTimerOnView:view];
+    [view setValue:@(HyBidMRAIDViewTestsStateHidden) forKey:@"state"]; // close returns early in this state
+
+    [view close];
+
+    XCTAssertFalse(timer.isValid);
+}
+
+- (void)test_cancel_invalidatesRunningAutoStoreKitTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    NSTimer *timer = [self startAutoStoreKitTimerOnView:view];
+
+    [view cancel];
+
+    XCTAssertFalse(timer.isValid);
+}
+
+- (void)test_close_beforeTimerIsScheduled_leavesNoRunningTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+
+    [view setAutoStoreKitViewTimer];
+    [view close];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+- (void)test_close_beforeResumedTimerIsScheduled_leavesNoRunningTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [self startAutoStoreKitTimerOnView:view];
+    [view pauseAutoStorekitViewTimer];
+
+    [view adHasFocus];
+    [view close];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+// cancel keeps modalVC, so only the removal itself can stop the queued scheduling.
+- (void)test_cancel_beforeTimerIsScheduled_leavesNoRunningTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+
+    [view setAutoStoreKitViewTimer];
+    [view cancel];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+- (void)test_endCardDisplayed_beforeResumedTimerIsScheduled_leavesNoRunningTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [self startAutoStoreKitTimerOnView:view];
+    [view pauseAutoStorekitViewTimer];
+
+    [view adHasFocus];
+    [view endCardViewDidDisplay];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+- (void)test_focusAfterClose_doesNotResumePausedTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [self startAutoStoreKitTimerOnView:view];
+    [view pauseAutoStorekitViewTimer];
+    [view close];
+    // close clears modalVC, which alone would skip the resume; put one back so only the cleared pause state can stop it.
+    [view setValue:[[UIViewController alloc] init] forKey:@"modalVC"];
+
+    [view adHasFocus];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+- (void)test_focusAfterEndCardDisplayed_doesNotResumePausedTimer {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [self startAutoStoreKitTimerOnView:view];
+    [view pauseAutoStorekitViewTimer];
+    [view endCardViewDidDisplay];
+
+    [view adHasFocus];
+    [self drainMainQueue];
+
+    [self assertNoRunningAutoStoreKitTimerOnView:view];
+}
+
+- (void)test_triggerAfterClose_presentsNothing {
+    id ad = [self mockAdForMRAIDView];
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKitAd:ad];
+    [view close];
+
+    [view triggerAutoStorekitView];
+
+    // The StoreKit parameters are read first on the way to presenting, so not reading them means nothing was presented.
+    [verifyCount(ad, never()) getSkAdNetworkModel];
+    [verifyCount(ad, never()) getOpenRTBSkAdNetworkModel];
+}
+
+// A test screen gets no window from a present, so the ad's screen is put in the test window by hand.
+// Without a window the trigger closes the ad as removed by the app and never reaches the StoreKit parameters.
+- (HyBidMRAIDView *)onScreenInterstitialWithAutoStoreKitAd:(id)ad {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKitAd:ad];
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    [self.testWindow addSubview:modal.view];
+    return view;
+}
+
+// A custom end card on the MRAID ad whose X was tapped while an SKOverlay opened, so its close waits for StoreKit
+- (id<HyBidEndCardViewDelegate>)heldEndCardCloseOnView:(HyBidMRAIDView *)view {
+    HyBidEndCardView *endCard = [[HyBidEndCardView alloc] initWithFrame:CGRectZero];
+    id<HyBidEndCardViewDelegate> endCardDelegate = mockProtocol(@protocol(HyBidEndCardViewDelegate));
+    endCard.delegate = endCardDelegate;
+    [endCard setValue:[[UIViewController alloc] init] forKey:@"rootViewController"];
+    [view setValue:endCard forKey:@"endCardView"];
+    [(id<HyBidSKOverlayPresentationObserver>)endCard skOverlayPresentationInFlightDidChange:YES];
+    [(id<HyBidMRAIDViewDelegate>)endCard mraidViewDidClose:nil];
+    XCTAssertTrue([[endCard valueForKey:@"isCloseHeldForSKOverlayPresentation"] boolValue], @"precondition: the end card's close waits for StoreKit");
+    return endCardDelegate;
+}
+
+- (void)test_skOverlayNoLongerInFlight_runsEndCardHeldClose {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    id<HyBidEndCardViewDelegate> endCardDelegate = [self heldEndCardCloseOnView:view];
+
+    [(id<HyBidSKOverlayPresentationObserver>)[view valueForKey:@"endCardView"] skOverlayPresentationInFlightDidChange:NO];
+
+    [verifyCount(endCardDelegate, times(1)) endCardViewWillClose];
+}
+
+// The app already took the ad away, so the end card's held close must not close it again when StoreKit answers (VMI-1930)
+- (void)test_skOverlayNoLongerInFlight_afterAppDismissedAd_dropsEndCardHeldClose {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    id<HyBidEndCardViewDelegate> endCardDelegate = [self heldEndCardCloseOnView:view];
+    HyBidEndCardView *endCard = [view valueForKey:@"endCardView"];
+
+    [view mraidModalViewControllerDidDismiss:[view valueForKey:@"modalVC"]];
+    [(id<HyBidSKOverlayPresentationObserver>)endCard skOverlayPresentationInFlightDidChange:NO];
+
+    [verifyCount(endCardDelegate, never()) endCardViewWillClose];
+}
+
+- (void)test_triggerOnScreen_readsStoreKitParameters {
+    id ad = [self mockAdForMRAIDView];
+    HyBidMRAIDView *view = [self onScreenInterstitialWithAutoStoreKitAd:ad];
+
+    [view triggerAutoStorekitView];
+
+    [verifyCount(ad, times(1)) getSkAdNetworkModel];
+}
+
+// The creative asked to close and the close waits for StoreKit (VMI-1930), so the SDK's own App Store page must not open.
+// The hold is set directly: this view has no web view to send mraid.close() through; the close tests above cover that path.
+- (void)test_triggerWhileCloseIsHeldForSKOverlay_presentsNothing {
+    id ad = [self mockAdForMRAIDView];
+    HyBidMRAIDView *view = [self onScreenInterstitialWithAutoStoreKitAd:ad];
+    [view setValue:@YES forKey:@"isCloseHeldForSKOverlayPresentation"];
+
+    [view triggerAutoStorekitView];
+
+    [verifyCount(ad, never()) getSkAdNetworkModel];
+    [verifyCount(ad, never()) getOpenRTBSkAdNetworkModel];
+}
+
+#pragma mark - Ad dismissed from outside the SDK (VMI-1825)
+
+- (void)assertModalDisappearingWhileBeingDismissed:(BOOL)beingDismissed notifiesDelegate:(BOOL)notifies {
+    HyBidTestDismissibleModalVC *modal = [[HyBidTestDismissibleModalVC alloc] initWithOrientationProperties:nil];
+    modal.stubbedBeingDismissed = beingDismissed;
+    id<PNLiteMRAIDModalViewControllerDelegate> delegate = mockProtocol(@protocol(PNLiteMRAIDModalViewControllerDelegate));
+    modal.delegate = delegate;
+
+    [modal viewDidDisappear:NO];
+
+    [verifyCount(delegate, times(notifies ? 1 : 0)) mraidModalViewControllerDidDismiss:modal];
+}
+
+- (void)test_modalDismissed_notifiesDelegate {
+    [self assertModalDisappearingWhileBeingDismissed:YES notifiesDelegate:YES];
+}
+
+// e.g. a full-screen browser presented on top of the ad
+- (void)test_modalCovered_doesNotNotifyDelegate {
+    [self assertModalDisappearingWhileBeingDismissed:NO notifiesDelegate:NO];
+}
+
+- (void)test_dismissedFromOutside_closesAdOnce {
+    MockInterruptionHandlerForClose *interruptionHandler = [[MockInterruptionHandlerForClose alloc] init];
+    HyBidSwizzleInterruptionHandlerSharedForClose(interruptionHandler);
+    @try {
+        HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+        [view setValue:@YES forKey:@"shouldHandleInterruptions"];
+        id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+        [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+        view.delegate = delegate;
+        NSTimer *timer = [self startAutoStoreKitTimerOnView:view];
+        PNLiteMRAIDModalViewController *modal = [view valueForKey:@"modalVC"];
+        modal.delegate = (id<PNLiteMRAIDModalViewControllerDelegate>)view;
+
+        [view mraidModalViewControllerDidDismiss:modal];
+
+        XCTAssertFalse(timer.isValid);
+        XCTAssertNil([view valueForKey:@"modalVC"]);
+        XCTAssertNil(modal.delegate, @"the controller can outlive the view, so it must not keep pointing at it");
+        XCTAssertTrue(view.closedByApp);
+        [verifyCount(delegate, times(1)) mraidViewDidClose:view];
+        XCTAssertEqual(interruptionHandler.deactivateContextCallCount, 1);
+    } @finally {
+        HyBidUnswizzleInterruptionHandlerSharedForClose();
+    }
+}
+
+- (HyBidTestDismissibleModalVC *)installReportingModalOnView:(HyBidMRAIDView *)view {
+    HyBidTestDismissibleModalVC *modal = [[HyBidTestDismissibleModalVC alloc] initWithOrientationProperties:nil];
+    modal.delegate = (id<PNLiteMRAIDModalViewControllerDelegate>)view;
+    [view setValue:modal forKey:@"modalVC"];
+    return modal;
+}
+
+- (void)test_close_isNotReportedBackAsDismissFromOutside {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [self installReportingModalOnView:view];
+
+    [view close];
+
+    XCTAssertFalse(view.closedByApp);
+}
+
+- (void)test_rewardedClosedFromCustomEndCard_dismissesWithReward {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    HyBidTestDismissibleModalVC *modal = [self installReportingModalOnView:view];
+    HyBidMRAIDRewardedPresenter *presenter = [[HyBidMRAIDRewardedPresenter alloc] initWithAd:[self mockAdForMRAIDView] withSkipOffset:0];
+    id<HyBidRewardedPresenterInternalDelegate> delegate = mockProtocol(@protocol(HyBidRewardedPresenterInternalDelegate));
+    presenter.delegate = (NSObject<HyBidRewardedPresenterDelegate> *)delegate;
+    view.delegate = presenter;
+    self.endCardView.delegate = (id<HyBidEndCardViewDelegate>)view;
+    [self.endCardView setValue:modal forKey:@"rootViewController"];
+
+    [self.endCardView close];
+
+    XCTAssertFalse(view.closedByApp);
+    [verify(delegate) rewardedPresenterDidDismiss:presenter];
+    [verifyCount(delegate, never()) rewardedPresenterDidDismissWithoutReward:anything()];
+}
+
+- (void)test_modalDelegate_isClearedWhenViewIsFreed {
+    PNLiteMRAIDModalViewController *modal = [[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil];
+    @autoreleasepool {
+        HyBidMRAIDView *view = [self makeRawMRAIDView];
+        modal.delegate = (id<PNLiteMRAIDModalViewControllerDelegate>)view;
+    }
+
+    XCTAssertNil(modal.delegate);
+}
+
+- (PNLiteMRAIDOrientationProperties *)orientationPropertiesForcingRotation {
+    PNLiteMRAIDOrientationProperties *properties = [[PNLiteMRAIDOrientationProperties alloc] init];
+    BOOL isLandscape = UIInterfaceOrientationIsLandscape([[UIApplication sharedApplication] statusBarOrientation]);
+    properties.forceOrientation = isLandscape ? PNLiteMRAIDForceOrientationPortrait : PNLiteMRAIDForceOrientationLandscape;
+    return properties;
+}
+
+- (void)presentModal:(HyBidTestDismissibleModalVC *)modal by:(HyBidTestPresenterVC *)presenter {
+    self.testWindow.rootViewController = presenter;
+    presenter.stubbedPresentedViewController = modal;
+    modal.stubbedPresentingViewController = presenter;
+}
+
+- (void)setOrientationRepresentInFlightOn:(PNLiteMRAIDModalViewController *)modal {
+    [modal setValue:@2 forKey:@"orientationRepresent"];
+}
+
+- (void)test_forceToOrientation_twice_representsOnceAndKeepsAdOpen {
+    for (NSNumber *presentedAfterRequest in @[@NO, @YES]) {
+        HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+        id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+        [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+        view.delegate = delegate;
+        HyBidTestDismissibleModalVC *modal = [self installReportingModalOnView:view];
+        HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+        if (!presentedAfterRequest.boolValue) { [self presentModal:modal by:presenter]; }
+
+        [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+        [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+        if (presentedAfterRequest.boolValue) { [self presentModal:modal by:presenter]; }
+        [self drainMainQueue];
+
+        XCTAssertEqual(presenter.presentCount, 1, @"presentedAfterRequest=%@", presentedAfterRequest);
+        XCTAssertEqual(modal.stubbedPresentingViewController, presenter, @"presentedAfterRequest=%@", presentedAfterRequest);
+        XCTAssertEqual([view valueForKey:@"modalVC"], modal, @"presentedAfterRequest=%@", presentedAfterRequest);
+        XCTAssertFalse(modal.isRepresentingForOrientation, @"presentedAfterRequest=%@", presentedAfterRequest);
+        [verifyCount(delegate, never()) mraidViewDidClose:anything()];
+    }
+
+    PNLiteMRAIDModalViewController *representing = [[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil];
+    [self setOrientationRepresentInFlightOn:representing];
+    [representing forceToOrientation:[self orientationPropertiesForcingRotation]];
+    XCTAssertTrue(representing.isRepresentingForOrientation);
+}
+
+- (void)test_forceToOrientation_whileBeingPresented_representsOnceAfterItAppears {
+    for (NSNumber *runsBeforeAppear in @[@YES, @NO]) {
+        HyBidTestDismissibleModalVC *modal = [[HyBidTestDismissibleModalVC alloc] initWithOrientationProperties:nil];
+        id<PNLiteMRAIDModalViewControllerDelegate> delegate = mockProtocol(@protocol(PNLiteMRAIDModalViewControllerDelegate));
+        modal.delegate = delegate;
+        HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+        [self presentModal:modal by:presenter];
+        modal.stubbedBeingPresented = YES;
+
+        [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+        [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+        if (runsBeforeAppear.boolValue) {
+            [self drainMainQueue];
+            XCTAssertEqual(presenter.presentCount, 0);
+        }
+
+        [modal viewDidAppear:NO];
+        modal.stubbedBeingPresented = NO;
+        [self drainMainQueue];
+        XCTAssertEqual(presenter.presentCount, 1, @"runsBeforeAppear=%@", runsBeforeAppear);
+        [verifyCount(delegate, never()) mraidModalViewControllerDidRotate:anything()];
+
+        [modal viewDidAppear:NO];
+        [verify(delegate) mraidModalViewControllerDidRotate:modal];
+        XCTAssertFalse(modal.isRepresentingForOrientation, @"runsBeforeAppear=%@", runsBeforeAppear);
+        [verifyCount(delegate, never()) mraidModalViewControllerDidDismiss:anything()];
+    }
+}
+
+- (void)test_forceToOrientation_whenAdCannotBeRepresented_leavesItAsIs {
+    NSDictionary<NSString *, void (^)(HyBidTestDismissibleModalVC *)> *cases = @{
+        @"browser over the ad": ^(HyBidTestDismissibleModalVC *modal) { modal.stubbedPresentedViewController = [[UIViewController alloc] init]; },
+        @"app dismissing the ad": ^(HyBidTestDismissibleModalVC *modal) { modal.stubbedBeingDismissed = YES; },
+        @"ad closed": ^(HyBidTestDismissibleModalVC *modal) { modal.delegate = nil; },
+    };
+    [cases enumerateKeysAndObjectsUsingBlock:^(NSString *name, void (^afterRequest)(HyBidTestDismissibleModalVC *), BOOL *stop) {
+        HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+        HyBidTestDismissibleModalVC *modal = [self installReportingModalOnView:view];
+        HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+        [self presentModal:modal by:presenter];
+
+        [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+        afterRequest(modal);
+        UIViewController *controllerOverAd = modal.stubbedPresentedViewController;
+        [self drainMainQueue];
+
+        XCTAssertEqual(presenter.presentCount, 0, @"%@", name);
+        XCTAssertEqual(modal.stubbedPresentingViewController, presenter, @"%@", name);
+        XCTAssertEqual(modal.stubbedPresentedViewController, controllerOverAd, @"%@", name);
+        XCTAssertFalse(modal.isRepresentingForOrientation, @"%@", name);
+        XCTAssertFalse(view.closedByApp, @"%@", name);
+    }];
+}
+
+- (void)test_orientationRepresent_outcome {
+    HyBidTestPresenterVC *refusingPresenter = [[HyBidTestPresenterVC alloc] init];
+    refusingPresenter.refusesPresentation = YES;
+    HyBidTestPresenterVC *stillPresentingPresenter = [[HyBidTestPresenterVC alloc] init];
+    NSArray<NSArray *> *cases = @[
+        @[@"presenter left the window", [[HyBidTestPresenterVC alloc] init], @NO, @NO, @YES, @YES],
+        @[@"presenter refuses", refusingPresenter, @YES, @NO, @YES, @YES],
+        @[@"modal never left", stillPresentingPresenter, @YES, @YES, @YES, @NO],
+        @[@"ad closed", [[HyBidTestPresenterVC alloc] init], @YES, @NO, @NO, @NO],
+    ];
+    for (NSArray *c in cases) {
+        NSString *name = c[0];
+        HyBidTestPresenterVC *presenter = c[1];
+        HyBidTestDismissibleModalVC *modal = [[HyBidTestDismissibleModalVC alloc] initWithOrientationProperties:nil];
+        id<PNLiteMRAIDModalViewControllerDelegate> delegate = mockProtocol(@protocol(PNLiteMRAIDModalViewControllerDelegate));
+        modal.delegate = [c[4] boolValue] ? delegate : nil;
+        if ([c[2] boolValue]) { self.testWindow.rootViewController = presenter; }
+        if ([c[3] boolValue]) { [self presentModal:modal by:presenter]; }
+        NSUInteger presentsBefore = presenter.presentCount;
+        [self setOrientationRepresentInFlightOn:modal];
+
+        [modal representFromViewController:presenter];
+
+        [verifyCount(delegate, times([c[5] boolValue] ? 1 : 0)) mraidModalViewControllerDidDismiss:anything()];
+        if (![c[4] boolValue]) { XCTAssertEqual(presenter.presentCount, presentsBefore, @"%@", name); }
+        XCTAssertFalse(modal.isRepresentingForOrientation, @"%@", name);
+    }
+}
+
+- (void)test_close_whileRepresentingForOrientation_closesAfterRepresentFinishes {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+    view.delegate = delegate;
+    HyBidTestDismissibleModalVC *modal = [self installReportingModalOnView:view];
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    [self presentModal:modal by:presenter];
+    presenter.holdsPresentCompletion = YES;
+    [modal forceToOrientation:[self orientationPropertiesForcingRotation]];
+    [self drainMainQueue];
+    XCTAssertTrue(modal.isPresentingForOrientation);
+
+    [view close];
+
+    [verifyCount(delegate, never()) mraidViewDidClose:anything()];
+    XCTAssertEqual([view valueForKey:@"modalVC"], modal);
+
+    presenter.heldPresentCompletion();
+
+    [verifyCount(delegate, times(1)) mraidViewDidClose:view];
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+    XCTAssertNil(modal.stubbedPresentingViewController);
+    XCTAssertEqual(presenter.presentCount, 1);
+    XCTAssertFalse(view.closedByApp);
+}
+
+- (void)test_close_duringOrientationRepresentDismiss_closesNowAndSkipsSecondPresent {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+    view.delegate = delegate;
+    HyBidTestDismissibleModalVC *modal = [self installReportingModalOnView:view];
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    [self presentModal:modal by:presenter];
+    [self setOrientationRepresentInFlightOn:modal];
+
+    [view close];
+
+    [verifyCount(delegate, times(1)) mraidViewDidClose:view];
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+
+    [modal representFromViewController:presenter];
+
+    XCTAssertEqual(presenter.presentCount, 0);
+    XCTAssertFalse(modal.isRepresentingForOrientation);
+    [verifyCount(delegate, never()) mraidViewDidClose:anything()];
+    XCTAssertFalse(view.closedByApp);
+}
+
+- (void)assertRewardedPresenterWhenClosedByApp:(BOOL)closedByApp rewards:(BOOL)rewards {
+    HyBidMRAIDRewardedPresenter *presenter = [[HyBidMRAIDRewardedPresenter alloc] initWithAd:[self mockAdForMRAIDView] withSkipOffset:0];
+    id<HyBidRewardedPresenterInternalDelegate> delegate = mockProtocol(@protocol(HyBidRewardedPresenterInternalDelegate));
+    presenter.delegate = (NSObject<HyBidRewardedPresenterDelegate> *)delegate;
+    HyBidMRAIDView *view = [self makeRawMRAIDView];
+    [view setValue:@(closedByApp) forKey:@"closedByApp"];
+
+    [presenter mraidViewDidClose:view];
+
+    [verifyCount(delegate, times(rewards ? 1 : 0)) rewardedPresenterDidDismiss:presenter];
+    [verifyCount(delegate, times(rewards ? 0 : 1)) rewardedPresenterDidDismissWithoutReward:presenter];
+}
+
+- (void)test_rewardedClosedByUser_dismissesWithReward {
+    [self assertRewardedPresenterWhenClosedByApp:NO rewards:YES];
+}
+
+- (void)test_rewardedClosedByApp_dismissesWithoutReward {
+    [self assertRewardedPresenterWhenClosedByApp:YES rewards:NO];
+}
+
+- (void)dismissWithoutRewardThroughDecoratorTo:(id<HyBidRewardedPresenterDelegate>)delegate {
+    PNLiteRewardedPresenterDecorator *decorator = [[PNLiteRewardedPresenterDecorator alloc] initWithRewardedPresenter:nil
+                                                                                                         withAdTracker:nil
+                                                                                                          withDelegate:(NSObject<HyBidRewardedPresenterDelegate> *)delegate];
+    [decorator rewardedPresenterDidDismissWithoutReward:nil];
+}
+
+- (void)test_rewardedDecorator_forwardsDismissWithoutReward {
+    id<HyBidRewardedPresenterInternalDelegate> delegate = mockProtocol(@protocol(HyBidRewardedPresenterInternalDelegate));
+
+    [self dismissWithoutRewardThroughDecoratorTo:delegate];
+
+    [verify(delegate) rewardedPresenterDidDismissWithoutReward:nil];
+    [verifyCount(delegate, never()) rewardedPresenterDidDismiss:anything()];
+}
+
+- (void)test_rewardedDecorator_whenDelegateCannotSkipReward_stillDismisses {
+    id<HyBidRewardedPresenterDelegate> delegate = mockProtocol(@protocol(HyBidRewardedPresenterDelegate));
+
+    [self dismissWithoutRewardThroughDecoratorTo:delegate];
+
+    [verify(delegate) rewardedPresenterDidDismiss:nil];
+}
+
+#pragma mark - Ad removed by the app without a dismiss callback (VMI-1825)
+
+- (void)assertAutoStoreKitTriggerOnModal:(PNLiteMRAIDModalViewController *)modal closesAd:(BOOL)closes {
+    id ad = [self mockAdForMRAIDView];
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKitAd:ad];
+    [view setValue:modal forKey:@"modalVC"];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+    view.delegate = delegate;
+
+    [view triggerAutoStorekitView];
+
+    [verifyCount(delegate, times(closes ? 1 : 0)) mraidViewDidClose:view];
+    XCTAssertEqual(view.closedByApp, closes);
+    // StoreKit parameters are read only on the way to presenting.
+    [verifyCount(ad, times(closes ? 0 : 1)) getSkAdNetworkModel];
+}
+
+// e.g. the app swapped the window's root controller
+- (void)test_autoStoreKitTrigger_whenAdLeftScreen_closesInsteadOfPresenting {
+    [self assertAutoStoreKitTriggerOnModal:[[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil] closesAd:YES];
+}
+
+- (void)test_autoStoreKitTrigger_whenAdOnScreen_presents {
+    PNLiteMRAIDModalViewController *modal = [[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil];
+    self.testWindow.rootViewController = modal;
+    [self assertAutoStoreKitTriggerOnModal:modal closesAd:NO];
+}
+
+- (void)test_autoStoreKitTrigger_whenAdCovered_doesNotClose {
+    HyBidTestDismissibleModalVC *modal = [[HyBidTestDismissibleModalVC alloc] initWithOrientationProperties:nil];
+    modal.stubbedPresentedViewController = [[UIViewController alloc] init];
+    [self assertAutoStoreKitTriggerOnModal:modal closesAd:NO];
+}
+
+- (void)test_autoStoreKitTrigger_duringOrientationRepresent_doesNotClose {
+    PNLiteMRAIDModalViewController *modal = [[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil];
+    [self setOrientationRepresentInFlightOn:modal];
+    [self assertAutoStoreKitTriggerOnModal:modal closesAd:NO];
+}
+
+- (void)test_clickThroughTrigger_whenAdLeftScreen_closesInsteadOfNavigating {
+    HyBidMRAIDView *view = [self makeShownInterstitialWithAutoStoreKit];
+    [view setValue:[[PNLiteMRAIDModalViewController alloc] initWithOrientationProperties:nil] forKey:@"modalVC"];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    view.delegate = delegate;
+    [view setValue:@YES forKey:@"hasBeenTouched"];
+    [view setValue:[NSURL URLWithString:@"https://example.com"] forKey:@"clickThrough"];
+
+    [view triggerClickThrough];
+
+    [verifyCount(delegate, never()) mraidViewNavigate:anything() withURL:anything()];
+    [verify(delegate) mraidViewDidClose:view];
 }
 
 #pragma mark - skipTimerCompleted (HyBidCountdownSimple close-button positioning)
@@ -2290,6 +3040,1179 @@ static int32_t HyBid_Test_commandTypeWithText(id self, SEL _cmd, NSString *text)
     XCTAssertEqualObjects(payload[@"type"], @1);
     XCTAssertEqualWithAccuracy([payload[@"accuracy"] doubleValue], 5.0, 0.001);
     XCTAssertEqualWithAccuracy([payload[@"lastfix"] doubleValue], 2.5, 1.0);
+}
+
+#pragma mark - VMI-1802: banner resize with allowOffscreen false
+
+static NSInteger const HyBidMRAIDViewTestsStateResized = 3;
+
+- (NSInteger)resizeBannerWithWidth:(int)width offsetX:(int)offsetX offsetY:(int)offsetY allowOffscreen:(BOOL)allowOffscreen webView:(HyBidCapturingWebView *)webView {
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    rootVC.view.frame = CGRectMake(0, 0, 375, 667);
+    PNLiteMRAIDBannerPresenter *presenter = [[PNLiteMRAIDBannerPresenter alloc] initWithAd:nil];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:NO isEndcard:NO];
+    view.frame = CGRectMake(0, 100, 320, 50);
+    [rootVC.view addSubview:view];
+    view.rootViewController = rootVC;
+    view.delegate = (id<HyBidMRAIDViewDelegate>)presenter;
+    [[view valueForKey:@"webView"] removeFromSuperview];
+    [view addSubview:webView];
+    [view setValue:webView forKey:@"webView"];
+    [view setValue:webView forKey:@"currentWebView"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+
+    [view setResizeProperties:@{@"width": @(width), @"height": @250, @"offsetX": @(offsetX), @"offsetY": @(offsetY),
+                                @"customClosePosition": @"top-right", @"allowOffscreen": @(allowOffscreen)}];
+    [view resize];
+    return [[view valueForKey:@"state"] integerValue];
+}
+
+- (void)test_resize_allowOffscreenFalse_fitsOnScreen_resizes {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:320 offsetX:0 offsetY:0 allowOffscreen:NO webView:webView], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,100,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_pastRightEdge_movesOnScreen {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:320 offsetX:200 offsetY:0 allowOffscreen:NO webView:webView], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(55,100,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_pastBottomEdge_movesOnScreen {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:320 offsetX:0 offsetY:500 allowOffscreen:NO webView:webView], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,417,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_pastTopLeftCorner_movesOnScreen {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:320 offsetX:-100 offsetY:-200 allowOffscreen:NO webView:webView], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,0,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_widerThanScreen_firesErrorAndKeepsState {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:400 offsetX:0 offsetY:0 allowOffscreen:NO webView:webView], HyBidMRAIDViewTestsStateDefault);
+    XCTAssertTrue([webView.lastEvaluatedJavaScript hasPrefix:@"mraid.fireErrorEvent("]);
+    XCTAssertTrue([webView.lastEvaluatedJavaScript hasSuffix:@"'resize');"]);
+}
+
+- (void)test_resize_allowOffscreenTrue_partlyOffscreen_resizes {
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    XCTAssertEqual([self resizeBannerWithWidth:320 offsetX:200 offsetY:0 allowOffscreen:YES webView:webView], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(200,100,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_bannerFrameChangesWhileResized_staysOnScreen {
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    rootVC.view.frame = CGRectMake(0, 0, 375, 667);
+    PNLiteMRAIDBannerPresenter *presenter = [[PNLiteMRAIDBannerPresenter alloc] initWithAd:nil];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:NO isEndcard:NO];
+    view.frame = CGRectMake(0, 100, 320, 50);
+    [rootVC.view addSubview:view];
+    view.rootViewController = rootVC;
+    view.delegate = (id<HyBidMRAIDViewDelegate>)presenter;
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    [[view valueForKey:@"webView"] removeFromSuperview];
+    [view addSubview:webView];
+    [view setValue:webView forKey:@"webView"];
+    [view setValue:webView forKey:@"currentWebView"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    [view setResizeProperties:@{@"width": @320, @"height": @250, @"offsetX": @0, @"offsetY": @500,
+                                @"customClosePosition": @"top-right", @"allowOffscreen": @NO}];
+    [view resize];
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,417,320,250);");
+
+    // A layout pass or rotation moves the banner; the resized ad must still be kept on screen.
+    view.frame = CGRectMake(0, 150, 320, 50);
+
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,417,320,250);");
+}
+
+- (void)test_resize_allowOffscreenFalse_pastBottomEdgeWithSafeAreaInset_keepsFullWebViewHeight {
+    // Safe area insets only reach the view inside a window.
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 375, 667)];
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    rootVC.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, 34, 0);
+    window.rootViewController = rootVC;
+    window.hidden = NO;
+    [rootVC.view layoutIfNeeded];
+    PNLiteMRAIDBannerPresenter *presenter = [[PNLiteMRAIDBannerPresenter alloc] initWithAd:nil];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:NO isEndcard:NO];
+    view.frame = CGRectMake(0, 100, 320, 50);
+    [rootVC.view addSubview:view];
+    view.rootViewController = rootVC;
+    view.delegate = (id<HyBidMRAIDViewDelegate>)presenter;
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    [[view valueForKey:@"webView"] removeFromSuperview];
+    [view addSubview:webView];
+    [view setValue:webView forKey:@"webView"];
+    [view setValue:webView forKey:@"currentWebView"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    XCTAssertEqual(rootVC.view.safeAreaInsets.bottom, 34);
+    [view setResizeProperties:@{@"width": @320, @"height": @250, @"offsetX": @0, @"offsetY": @500,
+                                @"customClosePosition": @"top-right", @"allowOffscreen": @NO}];
+    [view resize];
+    [rootVC.view layoutIfNeeded];
+
+    // Moved above the home indicator, not just inside the bounds, so the creative gets the full 250 it is told about.
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,383,320,250);");
+    XCTAssertEqual(CGRectGetHeight(webView.frame), 250);
+}
+
+/// A banner at 0,100 in a 375x667 root view, resized to 320x250 with offsetY 300, so the resized ad sits
+/// near the bottom (0,400) and is off screen once the root view turns landscape.
+- (HyBidMRAIDView *)bannerResizedAtBottomOfRootView:(UIViewController *)rootVC allowOffscreen:(BOOL)allowOffscreen webView:(HyBidCapturingWebView *)webView {
+    rootVC.view.frame = CGRectMake(0, 0, 375, 667);
+    PNLiteMRAIDBannerPresenter *presenter = [[PNLiteMRAIDBannerPresenter alloc] initWithAd:nil];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:NO isEndcard:NO];
+    view.frame = CGRectMake(0, 100, 320, 50);
+    [rootVC.view addSubview:view];
+    view.rootViewController = rootVC;
+    view.delegate = (id<HyBidMRAIDViewDelegate>)presenter;
+    [[view valueForKey:@"webView"] removeFromSuperview];
+    [view addSubview:webView];
+    [view setValue:webView forKey:@"webView"];
+    [view setValue:webView forKey:@"currentWebView"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    [view setResizeProperties:@{@"width": @320, @"height": @250, @"offsetX": @0, @"offsetY": @300,
+                                @"customClosePosition": @"top-right", @"allowOffscreen": @(allowOffscreen)}];
+    [view resize];
+    [rootVC.view layoutIfNeeded];
+    return view;
+}
+
+- (void)rotateRootView:(UIViewController *)rootVC toSize:(CGSize)size {
+    rootVC.view.frame = CGRectMake(0, 0, size.width, size.height);
+    [rootVC.view layoutIfNeeded];
+}
+
+- (void)test_resize_allowOffscreenFalse_rotationLeavesFrameOffscreen_movesItBackOnScreen {
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    HyBidMRAIDView *view = [self bannerResizedAtBottomOfRootView:rootVC allowOffscreen:NO webView:webView];
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,400,320,250);");
+
+    [self rotateRootView:rootVC toSize:CGSizeMake(667, 375)];
+
+    // 0,400 would be below a 375 pt tall screen with the close region out of reach.
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,125,320,250);");
+    XCTAssertTrue(CGRectEqualToRect([self resizeCloseRegionOfView:view inRootView:rootVC.view].superview.frame, CGRectMake(0, 125, 320, 250)));
+    XCTAssertTrue([webView.evaluatedJavaScripts containsObject:@"mraid.setMaxSize(667,375);"]);
+
+    [self rotateRootView:rootVC toSize:CGSizeMake(375, 667)];
+
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,400,320,250);");
+    XCTAssertTrue([webView.evaluatedJavaScripts containsObject:@"mraid.setMaxSize(375,667);"]);
+}
+
+- (void)test_resize_allowOffscreenFalse_rotationLeavesNoRoomForFrame_returnsToDefaultAndFiresError {
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    HyBidMRAIDView *view = [self bannerResizedAtBottomOfRootView:rootVC allowOffscreen:NO webView:webView];
+    UIView *resizeContainer = [self resizeCloseRegionOfView:view inRootView:rootVC.view].superview;
+    XCTAssertNotNil(resizeContainer);
+
+    [self rotateRootView:rootVC toSize:CGSizeMake(667, 200)];
+
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateDefault);
+    XCTAssertNil(resizeContainer.superview);
+    XCTAssertEqual(webView.superview, view);
+    XCTAssertTrue([webView.lastEvaluatedJavaScript hasPrefix:@"mraid.fireErrorEvent("]);
+    XCTAssertTrue([webView.lastEvaluatedJavaScript hasSuffix:@"'resize');"]);
+    XCTAssertEqual(rootVC.view.subviews.count, 1, @"only the banner is left in the root view");
+}
+
+- (void)test_resize_allowOffscreenTrue_rotation_keepsTheRequestedFrame {
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    HyBidCapturingWebView *webView = [[HyBidCapturingWebView alloc] init];
+    HyBidMRAIDView *view = [self bannerResizedAtBottomOfRootView:rootVC allowOffscreen:YES webView:webView];
+
+    [self rotateRootView:rootVC toSize:CGSizeMake(667, 200)];
+
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateResized);
+    XCTAssertEqualObjects(webView.lastEvaluatedJavaScript, @"mraid.setCurrentPosition(0,400,320,250);");
+}
+
+/// Runs the bundled mraid.js in a bare JSContext. MRAID errors land in `errors` as actions,
+/// commands sent to the SDK land in `commands`.
+- (JSContext *)mraidJSContextWithPlacement:(NSString *)placement {
+    NSString *path = [[NSBundle bundleForClass:[HyBidMRAIDView class]] pathForResource:@"hybidmraidscaling" ofType:@"js"];
+    NSString *mraidJS = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    XCTAssertNotNil(mraidJS);
+    JSContext *context = [[JSContext alloc] init];
+    [context evaluateScript:@"var window = this; var console = { log: function() {} }; var commands = [];"
+     "var document = { documentElement: { appendChild: function() {} },"
+     "  createElement: function() { return { setAttribute: function(name, value) { commands.push(value); },"
+     "                                       parentNode: { removeChild: function() {} } }; } };"];
+    [context evaluateScript:mraidJS];
+    [context evaluateScript:[NSString stringWithFormat:@"var errors = [];"
+                             "mraid.addEventListener('error', function(message, action) { errors.push(action); });"
+                             "mraid.setPlacementType('%@'); mraid.setMaxSize(320, 480); mraid.fireStateChangeEvent('default');", placement]];
+    XCTAssertNil(context.exception);
+    return context;
+}
+
+- (void)test_mraidJS_resize_onInterstitial_firesErrorWithResizeAction {
+    JSContext *context = [self mraidJSContextWithPlacement:@"interstitial"];
+    [context evaluateScript:@"mraid.resize();"];
+    XCTAssertNil(context.exception);
+    XCTAssertEqualObjects([[context evaluateScript:@"errors"] toArray], @[@"resize"]);
+    XCTAssertEqualObjects([[context evaluateScript:@"commands"] toArray], @[]);
+}
+
+- (void)test_mraidJS_resize_onInline_sendsResizeToTheSDK {
+    JSContext *context = [self mraidJSContextWithPlacement:@"inline"];
+    [context evaluateScript:@"mraid.setResizeProperties({ width: 320, height: 250, offsetX: 0, offsetY: 0, allowOffscreen: false }); mraid.resize();"];
+    XCTAssertNil(context.exception);
+    XCTAssertEqualObjects([[context evaluateScript:@"errors"] toArray], @[]);
+    XCTAssertEqualObjects([[context evaluateScript:@"commands[commands.length - 1]"] toString], @"mraid://resize");
+}
+
+- (void)test_mraidJS_resize_beforeSetResizeProperties_firesErrorWithResizeAction {
+    JSContext *context = [self mraidJSContextWithPlacement:@"inline"];
+    [context evaluateScript:@"mraid.resize();"];
+    XCTAssertNil(context.exception);
+    XCTAssertEqualObjects([[context evaluateScript:@"errors"] toArray], @[@"resize"]);
+    XCTAssertEqualObjects([[context evaluateScript:@"commands"] toArray], @[]);
+}
+
+- (void)test_mraidJS_resize_whenExpanded_firesErrorWithResizeAction {
+    JSContext *context = [self mraidJSContextWithPlacement:@"inline"];
+    [context evaluateScript:@"mraid.setResizeProperties({ width: 320, height: 250, offsetX: 0, offsetY: 0, allowOffscreen: false });"
+                             "mraid.fireStateChangeEvent('expanded'); mraid.resize();"];
+    XCTAssertNil(context.exception);
+    XCTAssertEqualObjects([[context evaluateScript:@"errors"] toArray], @[@"resize"]);
+    XCTAssertFalse([[context evaluateScript:@"commands.indexOf('mraid://resize') !== -1"] toBool]);
+}
+
+#pragma mark - VMI-1856: close after resize -> expand
+
+- (void)test_close_afterResizeThenExpand_removesResizeContainerFromRootView {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>"
+                                                  isInterstitial:NO
+                                                       isEndcard:NO
+                                                          withAd:[self mockAdForMRAIDView]];
+    AllowResizeMRAIDViewDelegate *delegate = [[AllowResizeMRAIDViewDelegate alloc] init];
+    view.delegate = delegate;
+    UIViewController *rootVC = self.testWindow.rootViewController;
+    view.rootViewController = rootVC;
+    [view oneFingerOneTap];
+
+    [self sendMRAIDCommand:@"mraid://setResizeProperties?width=300&height=250&offsetX=0&offsetY=0&customClosePosition=top-right&allowOffscreen=true" toView:view];
+    [self sendMRAIDCommand:@"mraid://resize" toView:view];
+    UIView *resizeContainer = [self resizeCloseRegionOfView:view inRootView:rootVC.view].superview;
+    XCTAssertEqual(resizeContainer.superview, rootVC.view);
+
+    [self sendMRAIDCommand:@"mraid://expand" toView:view];
+    // expandCreative: presents the modal on the next main-queue turn, let it happen before close.
+    [self drainMainQueue];
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateExpanded);
+
+    [self sendMRAIDCommand:@"mraid://close" toView:view];
+
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateDefault);
+    XCTAssertNil(resizeContainer.superview, @"the empty resize container would keep catching taps over the publisher's UI");
+    XCTAssertNil([self resizeCloseRegionOfView:view inRootView:rootVC.view]);
+    XCTAssertEqual([self currentWebViewFromView:view].superview, view);
+}
+
+#pragma mark - Expand present runs after close or a second expand (VMI-1916)
+
+static NSInteger const HyBidMRAIDViewTestsVMI1916StateDefault = 1;
+
+/// A view in the default state, ready to expand, presenting from a stub that records each present.
+- (HyBidMRAIDView *)makeExpandableViewIsInterstitial:(BOOL)isInterstitial presenter:(HyBidTestPresenterVC *)presenter {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:isInterstitial isEndcard:NO];
+    [view setValue:@(HyBidMRAIDViewTestsVMI1916StateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    view.rootViewController = presenter;
+    return view;
+}
+
+- (void)test_interstitial_closeRightAfterExpand_doesNotPresent {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+
+    [view showAsInterstitial];
+    [view close];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 0, @"the queued present must not run for a closed ad (nil present crash)");
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+}
+
+- (void)test_interstitial_closeFromWillExpandDelegate_doesNotPresent {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+    CloseOnWillExpandMRAIDViewDelegate *delegate = [[CloseOnWillExpandMRAIDViewDelegate alloc] init];
+    view.delegate = delegate;
+
+    // expand directly: showAsInterstitial sets isViewable itself after the expand returns.
+    XCTAssertNoThrow([view expand:nil supportVerve:NO]);
+    XCTAssertNoThrow([self drainMainQueue]);
+
+    XCTAssertEqual(presenter.presentCount, 0, @"closing from mraidViewWillExpand: must not lead to a nil present");
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+    XCTAssertFalse(view.isViewable, @"the closed ad must not be expanded and reported viewable again");
+}
+
+- (void)test_interstitial_showAfterRefusedPresent_presentsTheAd {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    presenter.refusesPresentation = YES;
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+
+    [view showAsInterstitial];
+    [self drainMainQueue];
+    XCTAssertEqual(presenter.presentCount, 1);
+    XCTAssertNil(presenter.presentedViewController, @"UIKit refused the first present");
+
+    presenter.refusesPresentation = NO;
+    [view showAsInterstitial];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 2, @"a show() after a refused present must present the ad again, not leave it dead");
+    XCTAssertNotNil([view valueForKey:@"modalVC"]);
+    XCTAssertEqual(presenter.presentedViewController, [view valueForKey:@"modalVC"]);
+}
+
+- (void)test_interstitial_showAfterAppScreenRefusedThePresent_presentsTheAd {
+    HyBidTestPresenterVC *presenter = [self stubPresenterInWindow];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+    UIViewController *appScreen = [UIViewController new];
+    presenter.stubbedPresentedViewController = appScreen; // the app presented its own screen in the same turn
+    presenter.refusesPresentation = YES;
+
+    [view showAsInterstitial];
+    [self drainMainQueue];
+    XCTAssertEqual(presenter.presentCount, 1);
+    XCTAssertEqual(presenter.presentedViewController, appScreen, @"UIKit refused the ad's present");
+
+    presenter.stubbedPresentedViewController = nil; // the app dismissed its screen
+    presenter.refusesPresentation = NO;
+    [view showAsInterstitial];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 2, @"the retry must present the ad, not leave it dead");
+    XCTAssertEqual(presenter.presentedViewController, [view valueForKey:@"modalVC"]);
+}
+
+- (void)test_interstitial_showWhileFirstPresentIsHeld_isIgnored {
+    // UIKit can hold a present until a running transition ends: nothing is presented yet, but the present still lands.
+    HyBidTestPresenterVC *presenter = [self stubPresenterInWindow];
+    presenter.refusesPresentation = YES; // no completion and nothing presented, like a held present
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+
+    [view showAsInterstitial];
+    [self drainMainQueue];
+    PNLiteMRAIDModalViewController *heldModal = [view valueForKey:@"modalVC"];
+    [view showAsInterstitial];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 1, @"a retry must not build a second modal while the first present is held");
+    XCTAssertEqual([view valueForKey:@"modalVC"], heldModal, @"the held modal keeps the ad and its close button");
+}
+
+- (void)test_interstitial_showTwiceInSameTurn_presentsOnce {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+
+    [view showAsInterstitial];
+    PNLiteMRAIDModalViewController *firstModal = [view valueForKey:@"modalVC"];
+    [view showAsInterstitial];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 1, @"a second show must not present again (already being presented crash)");
+    XCTAssertEqual([view valueForKey:@"modalVC"], firstModal, @"the shown modal keeps its close button");
+    XCTAssertEqual(presenter.presentedViewController, firstModal);
+}
+
+- (void)test_interstitial_expandAfterShown_isIgnored {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:YES presenter:presenter];
+    [view showAsInterstitial];
+    [self drainMainQueue];
+    PNLiteMRAIDModalViewController *shownModal = [view valueForKey:@"modalVC"];
+
+    [view showAsInterstitial];
+    [self drainMainQueue];
+
+    XCTAssertEqual(presenter.presentCount, 1, @"an expand on a shown interstitial must not present again");
+    XCTAssertEqual([view valueForKey:@"modalVC"], shownModal, @"the shown modal keeps its close button");
+}
+
+- (void)test_banner_expandCloseExpandInSameTurn_presentsOnlyTheLastModal {
+    HyBidTestPresenterVC *presenter = [[HyBidTestPresenterVC alloc] init];
+    HyBidMRAIDView *view = [self makeExpandableViewIsInterstitial:NO presenter:presenter];
+
+    [view expand:nil supportVerve:NO];
+    [view close];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    [view expand:nil supportVerve:NO];
+    PNLiteMRAIDModalViewController *secondModal = [view valueForKey:@"modalVC"];
+    [self drainMainQueue];
+
+    XCTAssertNotNil(secondModal);
+    XCTAssertEqual(presenter.presentCount, 1);
+    XCTAssertEqual(presenter.presentedViewController, secondModal);
+}
+
+#pragma mark - VMI-1922: Verve expandable link and creative expand on an interstitial
+
+- (HyBidTestPresenterVC *)stubPresenterInWindow {
+    HyBidTestPresenterVC *presenter = [HyBidTestPresenterVC new];
+    self.testWindow.rootViewController = presenter;
+    return presenter;
+}
+
+- (HyBidMRAIDView *)shownInterstitialWithDelegate:(id)delegate rootViewController:(UIViewController *)rootVC {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    view.delegate = delegate;
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    // No 0.5 s wait for the creative's useCustomClose value.
+    [view setValue:@YES forKey:@"obtainedUseCustomCloseValue"];
+    [view showAsInterstitialFromViewController:rootVC];
+    [self waitUntilOnScreen:view];
+    return view;
+}
+
+// The test bundle has no host app and UIKit never finishes a present, so the helpers present from HyBidTestPresenterVC.
+- (void)waitUntilOnScreen:(HyBidMRAIDView *)view {
+    [self drainMainQueue];
+    XCTAssertTrue(view.isViewable, @"precondition: the interstitial is on screen");
+}
+
+- (NSURL *)expandPageFileURL {
+    NSURL *url = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"vmi1922_expand.html"];
+    [@"<html>part 2</html>" writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return url;
+}
+
+- (void)test_interstitialVerveExpandableLinkWhileShown_opensInTheShownModalWithItsCloseButton {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    [given([delegate respondsToSelector:@selector(mraidViewWillExpand:)]) willReturnBool:YES];
+    UIViewController *rootVC = [self stubPresenterInWindow];
+    HyBidMRAIDView *view = [self shownInterstitialWithDelegate:delegate rootViewController:rootVC];
+    UIViewController *shownModal = [view valueForKey:@"modalVC"];
+    XCTAssertEqual(rootVC.presentedViewController, shownModal, @"precondition: the interstitial is shown");
+    // Port 1 refuses at once, so the old code fails the part 2 fetch without the network.
+    NSURL *verveURL = [NSURL URLWithString:@"https://127.0.0.1:1/?host=vrvm.com&type=expandable"];
+    WKNavigationAction *tap = [self mockNavigationActionWithURL:verveURL navigationType:WKNavigationTypeLinkActivated];
+
+    [self assertDecisionHandlerCalledOnceWithExpectedPolicy:WKNavigationActionPolicyAllow block:^(void (^decisionHandler)(WKNavigationActionPolicy)) {
+        [view webView:[self currentWebViewFromView:view] decidePolicyForNavigationAction:tap decisionHandler:decisionHandler];
+    }];
+    [self drainMainQueue];
+
+    XCTAssertEqual([view valueForKey:@"modalVC"], shownModal);
+    XCTAssertEqual(rootVC.presentedViewController, shownModal);
+    XCTAssertEqual([self currentWebViewFromView:view].superview, shownModal.view, @"the page opens in the shown ad's web view");
+    UIView *closeButton = [view valueForKey:@"closeButton"];
+    XCTAssertNotNil(closeButton);
+    XCTAssertTrue([closeButton isDescendantOfView:shownModal.view], @"the close button must be on the modal that is on screen");
+    [verifyCount(delegate, times(1)) mraidViewWillExpand:view];
+    [rootVC dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (void)test_interstitialVerveExpandableLinkWithTargetBlank_loadsInTheShownAdNotTheBrowser {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    UIViewController *rootVC = [self stubPresenterInWindow];
+    HyBidMRAIDView *view = [self shownInterstitialWithDelegate:delegate rootViewController:rootVC];
+    UIViewController *shownModal = [view valueForKey:@"modalVC"];
+    // Records the load instead of starting it, a real load calls back into the next test.
+    HyBidTestRecordingWebView *shownWebView = [HyBidTestRecordingWebView new];
+    [view setValue:shownWebView forKey:@"currentWebView"];
+    NSURL *verveURL = [NSURL URLWithString:@"https://127.0.0.1:1/?host=vrvm.com&type=expandable"];
+    // target="_blank": WebKit asks with no target frame, then calls createWebViewWithConfiguration: if the link is allowed.
+    WKNavigationAction *tap = mock([WKNavigationAction class]);
+    [given([tap request]) willReturn:[NSURLRequest requestWithURL:verveURL]];
+    [given([tap navigationType]) willReturnInteger:WKNavigationTypeLinkActivated];
+
+    [self assertDecisionHandlerCalledOnceWithExpectedPolicy:WKNavigationActionPolicyCancel block:^(void (^decisionHandler)(WKNavigationActionPolicy)) {
+        [view webView:shownWebView decidePolicyForNavigationAction:tap decisionHandler:decisionHandler];
+    }];
+    // Lets the show's close setup run here, not inside the next test.
+    [self drainMainQueue];
+    [self drainZeroDelayDispatchAfter];
+
+    XCTAssertEqualObjects(shownWebView.loadedRequest.URL, verveURL, @"the page loads in the shown ad's web view");
+    XCTAssertEqual([view valueForKey:@"modalVC"], shownModal);
+    XCTAssertNotNil([self closeButtonOnScreenInView:view]);
+    [verifyCount(delegate, never()) mraidViewNavigate:anything() withURL:anything()];
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_interstitialCloseAfterVerveExpandableLink_closesTheShownAdOnce {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    [given([delegate respondsToSelector:@selector(mraidViewDidClose:)]) willReturnBool:YES];
+    HyBidTestPresenterVC *presenter = [self stubPresenterInWindow];
+    HyBidMRAIDView *view = [self shownInterstitialWithDelegate:delegate rootViewController:presenter];
+    UIViewController *shownModal = [view valueForKey:@"modalVC"];
+    NSURL *verveURL = [NSURL URLWithString:@"https://127.0.0.1:1/?host=vrvm.com&type=expandable"];
+    WKNavigationAction *tap = [self mockNavigationActionWithURL:verveURL navigationType:WKNavigationTypeLinkActivated];
+    [view webView:[self currentWebViewFromView:view] decidePolicyForNavigationAction:tap decisionHandler:^(WKNavigationActionPolicy policy) {}];
+    [self drainMainQueue];
+    XCTAssertEqual([view valueForKey:@"modalVC"], shownModal, @"precondition: the Verve page opens in the shown modal");
+    UIButton *closeButton = [view valueForKey:@"closeButton"];
+    XCTAssertEqualObjects([closeButton actionsForTarget:view forControlEvent:UIControlEventTouchUpInside], @[@"close"]);
+    // UIKit never finishes a present in the test bundle and drops a dismiss of it, so the shown modal is replaced with a
+    // double that leaves its presenter when dismissed, like UIKit does.
+    HyBidTestDismissibleModalVC *onScreen = [HyBidTestDismissibleModalVC new];
+    onScreen.stubbedPresentingViewController = presenter;
+    presenter.stubbedPresentedViewController = onScreen;
+    [view setValue:onScreen forKey:@"modalVC"];
+
+    // The test bundle has no UIApplication to dispatch the button's action, so run it as the tap would.
+    [view close];
+    [self drainMainQueue];
+
+    XCTAssertNil(presenter.presentedViewController, @"the closed ad must not stay on screen");
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateHidden);
+    [verifyCount(delegate, times(1)) mraidViewDidClose:view];
+}
+
+- (void)test_interstitialRawExpandBeforeShow_presentsNothing {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewWillExpand:)]) willReturnBool:YES];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    UIViewController *rootVC = self.testWindow.rootViewController;
+    view.rootViewController = rootVC;
+    view.delegate = delegate;
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    NSString *expandWithURL = [@"mraid://expand?url=" stringByAppendingString:[[self expandPageFileURL].absoluteString stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]]];
+
+    [self sendMRAIDCommand:@"mraid://expand" toView:view];
+    [self sendMRAIDCommand:expandWithURL toView:view];
+    [self drainMainQueue];
+
+    XCTAssertNil([view valueForKey:@"modalVC"]);
+    XCTAssertNil(rootVC.presentedViewController);
+    [verifyCount(delegate, never()) mraidViewWillExpand:anything()];
+}
+
+- (void)test_interstitialRawExpandBeforeShow_thenShow_presentsTheAdOnce {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewWillExpand:)]) willReturnBool:YES];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    HyBidTestPresenterVC *rootVC = [self stubPresenterInWindow];
+    view.rootViewController = rootVC;
+    view.delegate = delegate;
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [self sendMRAIDCommand:@"mraid://expand" toView:view];
+    [self drainMainQueue];
+
+    XCTAssertEqual(rootVC.presentCount, 0u, @"the creative's expand must not put the ad on screen before show()");
+    [verifyCount(delegate, never()) mraidViewWillExpand:anything()];
+
+    [view showAsInterstitialFromViewController:rootVC];
+    [self drainMainQueue];
+
+    XCTAssertEqual(rootVC.presentCount, 1u);
+    XCTAssertEqual(rootVC.presentedViewController, [view valueForKey:@"modalVC"]);
+    [verifyCount(delegate, times(1)) mraidViewWillExpand:view];
+}
+
+- (void)test_interstitialShownTwice_keepsTheFirstModal {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewWillExpand:)]) willReturnBool:YES];
+    HyBidTestPresenterVC *rootVC = [self stubPresenterInWindow];
+    HyBidMRAIDView *view = [self shownInterstitialWithDelegate:delegate rootViewController:rootVC];
+    UIViewController *shownModal = [view valueForKey:@"modalVC"];
+    XCTAssertEqual(rootVC.presentCount, 1u, @"precondition: the interstitial is shown");
+
+    [view showAsInterstitialFromViewController:rootVC];
+    [self drainMainQueue];
+
+    XCTAssertEqual([view valueForKey:@"modalVC"], shownModal, @"a second expand must not replace the modal on screen");
+    XCTAssertEqual(rootVC.presentCount, 1u);
+    XCTAssertEqual([self currentWebViewFromView:view].superview, shownModal.view);
+    [verifyCount(delegate, times(1)) mraidViewWillExpand:view];
+}
+
+- (void)test_bannerExpandWithURLCommand_expandsAsACreativeExpand {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:NO isEndcard:NO];
+    UIViewController *rootVC = self.testWindow.rootViewController;
+    view.rootViewController = rootVC;
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view oneFingerOneTap];
+    NSString *expandWithURL = [@"mraid://expand?url=" stringByAppendingString:[[self expandPageFileURL].absoluteString stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]]];
+
+    [self sendMRAIDCommand:expandWithURL toView:view];
+    [self drainMainQueue];
+
+    XCTAssertEqual(rootVC.presentedViewController, [view valueForKey:@"modalVC"]);
+    XCTAssertEqual([[view valueForKey:@"state"] integerValue], HyBidMRAIDViewTestsStateExpanded);
+    // Only a creative expand (supportVerve:NO) lets the part 2 page load in the web view.
+    XCTAssertTrue([[view valueForKey:@"isExpanded"] boolValue]);
+    [rootVC dismissViewControllerAnimated:NO completion:nil];
+}
+
+#pragma mark - VMI-1922: close button on the Verve expandable page
+
+- (HyBidMRAIDView *)shownFullscreenAdWithSkipOffset:(NSInteger)skipOffset isRewarded:(BOOL)isRewarded useCustomClose:(BOOL)useCustomClose {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    view.delegate = delegate;
+    view.isRewarded = isRewarded;
+    [view setValue:@(skipOffset) forKey:@"skipOffset"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    if (useCustomClose) {
+        [self sendMRAIDCommand:@"mraid://useCustomClose?useCustomClose=true" toView:view];
+    }
+    [view setValue:@YES forKey:@"obtainedUseCustomCloseValue"];
+    [view showAsInterstitialFromViewController:[self stubPresenterInWindow]];
+    [self waitUntilOnScreen:view];
+    [self drainZeroDelayDispatchAfter];
+    return view;
+}
+
+// The close behaviour is set up in a dispatch_after with no delay, which can run after a plain dispatch_async.
+- (void)drainZeroDelayDispatchAfter {
+    XCTestExpectation *drained = [self expectationWithDescription:@"dispatch_after drained"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0), dispatch_get_main_queue(), ^{ [drained fulfill]; });
+    [self waitForExpectations:@[drained] timeout:5];
+}
+
+- (void)tapVerveExpandableLinkInView:(HyBidMRAIDView *)view {
+    // Port 1 refuses at once, so the old code fails the part 2 fetch without the network.
+    NSURL *verveURL = [NSURL URLWithString:@"https://127.0.0.1:1/?host=vrvm.com&type=expandable"];
+    WKNavigationAction *tap = [self mockNavigationActionWithURL:verveURL navigationType:WKNavigationTypeLinkActivated];
+    [view webView:[self currentWebViewFromView:view] decidePolicyForNavigationAction:tap decisionHandler:^(WKNavigationActionPolicy policy) {}];
+    [self drainMainQueue];
+    [self drainZeroDelayDispatchAfter];
+}
+
+// A countdown left running fires into the tests that run after this one.
+- (void)stopCountdownsAndDismissView:(HyBidMRAIDView *)view {
+    // The countdown creates its timer in a queued block, so let it run first or the pause finds no timer
+    [self drainMainQueue];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    [countdown updateTimerStateWithRemainingSeconds:[countdown getRemainingTime] withTimerState:HyBidTimerState_Pause];
+    [[view valueForKey:@"closeButtonOffsetTimer"] invalidate];
+    [self.testWindow.rootViewController dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (UIView *)closeButtonOnScreenInView:(HyBidMRAIDView *)view {
+    UIView *closeButton = [view valueForKey:@"closeButton"];
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    return [closeButton isDescendantOfView:modal.view] ? closeButton : nil;
+}
+
+- (void)test_interstitialVervePageDuringCountdown_showsTheCloseButtonAtOnce {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertNotNil(countdown.superview, @"precondition: the skip countdown is on screen");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertNotNil([self closeButtonOnScreenInView:view]);
+    XCTAssertNil(countdown.superview);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_interstitialVervePageWithUseCustomClose_showsTheCloseButtonAtOnce {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:YES];
+    XCTAssertNil([self closeButtonOnScreenInView:view], @"precondition: the creative draws its own close");
+    XCTAssertTrue([[view valueForKey:@"closeButtonOffsetTimer"] isValid], @"precondition: the native close waits for its delay");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertNotNil([self closeButtonOnScreenInView:view]);
+    XCTAssertNil([view valueForKey:@"closeButtonOffsetTimer"]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageDuringCountdown_keepsTheRemainingCountdown {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:30 isRewarded:YES useCustomClose:NO];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertNotNil(countdown.superview, @"precondition: the reward countdown is on screen");
+    // Paused at a value the full offset can't have, so a restart shows up and the live timer can't move it. Pause only
+    // takes a value from a running timer, so it is started at 12 first.
+    [countdown updateTimerStateWithRemainingSeconds:12 withTimerState:HyBidTimerState_Start];
+    [self drainMainQueue];
+    [countdown updateTimerStateWithRemainingSeconds:12 withTimerState:HyBidTimerState_Pause];
+    XCTAssertEqual([countdown getRemainingTime], 12, @"precondition: the countdown is paused at 12");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertNil([self closeButtonOnScreenInView:view]);
+    XCTAssertEqual([view valueForKey:@"skipOverlay"], countdown);
+    XCTAssertNotNil(countdown.superview);
+    XCTAssertEqual([countdown getRemainingTime], 12, @"the page neither restarts nor skips the countdown");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageWithUseCustomClose_showsTheRestOfTheNativeCloseDelay {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:30 isRewarded:YES useCustomClose:YES];
+    XCTAssertTrue([[view valueForKey:@"closeButtonOffsetTimer"] isValid], @"precondition: the native close waits for its delay");
+    NSInteger nativeCloseDelay = [((HyBidSkipOffset *)[view valueForKey:@"nativeCloseButtonDelay"]).offset integerValue];
+    XCTAssertTrue(nativeCloseDelay > 5 && nativeCloseDelay < 30, @"precondition: the native close delay is shorter than the skip offset");
+    [view setValue:@5 forKey:@"closeButtonTimeElapsed"];
+
+    [self tapVerveExpandableLinkInView:view];
+
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    XCTAssertTrue([countdown isDescendantOfView:modal.view]);
+    XCTAssertEqual([countdown getRemainingTime], nativeCloseDelay - 5, @"the page keeps the timer that runs, not the skip offset");
+    XCTAssertNil([self closeButtonOnScreenInView:view]);
+    XCTAssertNil([view valueForKey:@"closeButtonOffsetTimer"]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageAfterUseCustomCloseTurnedOffAndAPause_keepsTheRestOfTheNativeCloseDelay {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:30 isRewarded:YES useCustomClose:YES];
+    XCTAssertTrue([[view valueForKey:@"closeButtonOffsetTimer"] isValid], @"precondition: the native close timer runs");
+    NSInteger nativeCloseDelay = [((HyBidSkipOffset *)[view valueForKey:@"nativeCloseButtonDelay"]).offset integerValue];
+    XCTAssertTrue(nativeCloseDelay > 5 && nativeCloseDelay < 30, @"precondition: the native close delay is shorter than the skip offset");
+    [view setValue:@5 forKey:@"closeButtonTimeElapsed"];
+    // The creative changes its mind after the timer started, and the app goes to the background and back.
+    [self sendMRAIDCommand:@"mraid://useCustomClose?useCustomClose=false" toView:view];
+    [view adHasNoFocus];
+    XCTAssertNil([view valueForKey:@"closeButtonOffsetTimer"], @"precondition: the pause stopped the timer");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertEqual([countdown getRemainingTime], nativeCloseDelay - 5, @"the page keeps the timer that ran, not the skip offset");
+    XCTAssertNil([self closeButtonOnScreenInView:view]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageWithUseCustomCloseAfterTheNativeCloseDelay_showsTheCloseButtonAtOnce {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:30 isRewarded:YES useCustomClose:YES];
+    NSInteger nativeCloseDelay = [((HyBidSkipOffset *)[view valueForKey:@"nativeCloseButtonDelay"]).offset integerValue];
+    XCTAssertTrue(nativeCloseDelay < 30, @"precondition: the skip offset would still be running");
+    [view setValue:@(nativeCloseDelay) forKey:@"closeButtonTimeElapsed"];
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertNotNil([self closeButtonOnScreenInView:view]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageAfterTheCountdownEnded_keepsTheSkipOverlayNotAPlainX {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:1 isRewarded:YES useCustomClose:NO];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    NSDate *giveUp = [NSDate dateWithTimeIntervalSinceNow:4];
+    while ([countdown getRemainingTime] > 0 && [giveUp timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    }
+    XCTAssertEqual([countdown getRemainingTime], -1, @"precondition: the reward countdown has ended");
+    XCTAssertNotNil(countdown.superview, @"precondition: the finished countdown is still on screen with its skip button");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertEqual([view valueForKey:@"skipOverlay"], countdown);
+    XCTAssertNotNil(countdown.superview, @"the skip overlay stays, a plain X would skip the end card");
+    XCTAssertNil([self closeButtonOnScreenInView:view]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_rewardedVervePageWithCloseAlreadyOnScreen_keepsTheClose {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    view.delegate = delegate;
+    view.isRewarded = YES;
+    [view setValue:@30 forKey:@"skipOffset"];
+    // No native close delay: with useCustomClose the SDK puts its X up at show.
+    [view setValue:[[HyBidSkipOffset alloc] initWithOffset:@0 isCustom:YES] forKey:@"nativeCloseButtonDelay"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [self sendMRAIDCommand:@"mraid://useCustomClose?useCustomClose=true" toView:view];
+    [view setValue:@YES forKey:@"obtainedUseCustomCloseValue"];
+    [view showAsInterstitialFromViewController:[self stubPresenterInWindow]];
+    [self waitUntilOnScreen:view];
+    [self drainZeroDelayDispatchAfter];
+    UIView *closeButton = [self closeButtonOnScreenInView:view];
+    XCTAssertNotNil(closeButton, @"precondition: the native close is on screen");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertEqual([self closeButtonOnScreenInView:view], closeButton);
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    XCTAssertFalse([[view valueForKey:@"skipOverlay"] isDescendantOfView:modal.view], @"no countdown over a close the user already has");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_onlyTheRewardedPresenter_marksItsMRAIDViewAsRewarded {
+    HyBidMRAIDRewardedPresenter *rewarded = [[HyBidMRAIDRewardedPresenter alloc] initWithAd:[self mockAdForMRAIDView] withSkipOffset:30];
+    PNLiteMRAIDInterstitialPresenter *interstitial = [[PNLiteMRAIDInterstitialPresenter alloc] initWithAd:[self mockAdForMRAIDView] withSkipOffset:3];
+
+    [rewarded load];
+    [interstitial load];
+
+    XCTAssertTrue(((HyBidMRAIDView *)[rewarded valueForKey:@"mraidView"]).isRewarded);
+    XCTAssertFalse(((HyBidMRAIDView *)[interstitial valueForKey:@"mraidView"]).isRewarded);
+}
+
+- (void)test_rewardedVervePageOnALandingPageAd_showsTheHiddenCountdown {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    view.delegate = delegate;
+    view.isRewarded = YES;
+    [view setValue:@30 forKey:@"skipOffset"];
+    // A landing-page ad hides the countdown until its final page.
+    [view setValue:@YES forKey:@"hideCountdownForLandingPage"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"obtainedUseCustomCloseValue"];
+    [view showAsInterstitialFromViewController:[self stubPresenterInWindow]];
+    [self waitUntilOnScreen:view];
+    [self drainZeroDelayDispatchAfter];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertTrue(countdown.superview != nil && countdown.hidden, @"precondition: the countdown runs hidden");
+
+    [self tapVerveExpandableLinkInView:view];
+
+    XCTAssertFalse(countdown.hidden);
+    XCTAssertNil([self closeButtonOnScreenInView:view]);
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_interstitialVerveTapBeforeTheUseCustomCloseWait_keepsTheCountdownOffTheClose {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    view.delegate = delegate;
+    [view setValue:@3 forKey:@"skipOffset"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    // The creative never sends useCustomClose, so show() waits 0.5 s for it before adding the countdown.
+    [view showAsInterstitialFromViewController:[self stubPresenterInWindow]];
+    [self waitUntilOnScreen:view];
+    XCTAssertNil([view valueForKey:@"skipOverlay"], @"precondition: the countdown is still waiting");
+
+    [self tapVerveExpandableLinkInView:view];
+    XCTestExpectation *waited = [self expectationWithDescription:@"useCustomClose wait over"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [waited fulfill]; });
+    [self waitForExpectations:@[waited] timeout:5];
+
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    XCTAssertNotNil([self closeButtonOnScreenInView:view]);
+    XCTAssertFalse([[view valueForKey:@"skipOverlay"] isDescendantOfView:modal.view], @"a countdown would sit over the X and take its taps");
+    [self stopCountdownsAndDismissView:view];
+}
+
+// The X is drawn when it is not hidden and not masked out. During an SKOverlay presentation it is not drawn,
+// but it still takes the tap, so a tap where it is does not reach the ad under it (VMI-1930)
+static BOOL HyBidIsDrawn(UIView *view) { return !view.hidden && view.layer.mask == nil && view.alpha > 0.01; }
+
+// A tap on a control. The hostless test runner has no UIApplication, so UIControl's own sendAction:to:forEvent:
+// delivers nothing. For this one tap it hands the action straight to the target, as UIApplication would,
+// so the control's own sendAction:to:forEvent: still runs first, as for a real touch.
+static void HyBidTapControl(UIControl *control) {
+    Method send = class_getInstanceMethod([UIControl class], @selector(sendAction:to:forEvent:));
+    IMP original = method_getImplementation(send);
+    IMP deliver = imp_implementationWithBlock(^(UIControl *sender, SEL action, id target, UIEvent *event) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, action, sender);
+    });
+    method_setImplementation(send, deliver);
+    for (id target in control.allTargets) {
+        for (NSString *action in [control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside]) {
+            [control sendAction:NSSelectorFromString(action) to:target forEvent:nil];
+        }
+    }
+    method_setImplementation(send, original);
+    imp_removeBlock(deliver);
+}
+
+#pragma mark - SKOverlay presentation in flight (VMI-1930)
+
+- (void)tellView:(HyBidMRAIDView *)view skOverlayPresentationIsInFlight:(BOOL)isInFlight {
+    XCTAssertTrue([view respondsToSelector:@selector(skOverlayPresentationInFlightDidChange:)],
+                  @"The MRAID view must follow the SKOverlay presentation to hide its close button");
+    if ([view respondsToSelector:@selector(skOverlayPresentationInFlightDidChange:)]) {
+        [(id<HyBidSKOverlayPresentationObserver>)view skOverlayPresentationInFlightDidChange:isInFlight];
+    }
+}
+
+- (void)test_skOverlayInFlight_hidesSkipOverlayOnScreen {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    HyBidSkipOverlay *skipOverlay = [view valueForKey:@"skipOverlay"];
+    XCTAssertNotNil(skipOverlay.superview, @"precondition: the countdown that turns into the X is on screen");
+    XCTAssertFalse(skipOverlay.hidden, @"precondition: the countdown is visible");
+
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    XCTAssertFalse(HyBidIsDrawn(skipOverlay), @"A tap on the X during the presentation would leave the overlay over the app");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayNoLongerInFlight_showsSkipOverlayAgain {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    HyBidSkipOverlay *skipOverlay = [view valueForKey:@"skipOverlay"];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    [self tellView:view skOverlayPresentationIsInFlight:NO];
+
+    XCTAssertTrue(HyBidIsDrawn(skipOverlay), @"The X must come back once StoreKit answered");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (HyBidMRAIDView *)shownLandingPageAdWithHiddenCountdown {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO];
+    [view setValue:@3 forKey:@"skipOffset"];
+    // A landing-page ad hides the countdown until its final page.
+    [view setValue:@YES forKey:@"hideCountdownForLandingPage"];
+    [view setValue:@(HyBidMRAIDViewTestsStateDefault) forKey:@"state"];
+    [view setValue:@YES forKey:@"obtainedUseCustomCloseValue"];
+    [view showAsInterstitialFromViewController:[self stubPresenterInWindow]];
+    [self waitUntilOnScreen:view];
+    [self drainZeroDelayDispatchAfter];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertTrue(countdown.superview != nil && countdown.hidden, @"precondition: the countdown runs hidden");
+    return view;
+}
+
+- (void)test_skOverlayNoLongerInFlight_keepsLandingPageCountdownHidden {
+    HyBidMRAIDView *view = [self shownLandingPageAdWithHiddenCountdown];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    [self tellView:view skOverlayPresentationIsInFlight:NO];
+
+    XCTAssertTrue(countdown.hidden, @"The landing page keeps its countdown hidden after the overlay presented");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayInFlight_countdownCompletes_keepsXHidden {
+    HyBidMRAIDView *view = [self shownLandingPageAdWithHiddenCountdown];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    [view skipTimerCompleted];
+
+    XCTAssertFalse(HyBidIsDrawn(countdown), @"An X that appears during the presentation could close the ad under the overlay");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayInFlight_hidesCloseButtonOnScreen {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tapVerveExpandableLinkInView:view];
+    UIView *closeButton = [self closeButtonOnScreenInView:view];
+    XCTAssertNotNil(closeButton, @"precondition: the close button is on screen");
+
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    XCTAssertFalse(HyBidIsDrawn(closeButton), @"A tap on the X during the presentation would leave the overlay over the app");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayInFlight_closeButtonAddedDuringPresentation_isHidden {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    [self tapVerveExpandableLinkInView:view];
+
+    UIView *closeButton = [self closeButtonOnScreenInView:view];
+    XCTAssertNotNil(closeButton, @"precondition: the Verve page adds the close button");
+    XCTAssertFalse(HyBidIsDrawn(closeButton), @"An X added during the presentation could close the ad under the overlay");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayInFlight_skipOverlayAddedDuringPresentation_isHidden {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+    HyBidSkipOverlay *oldCountdown = [view valueForKey:@"skipOverlay"];
+    [oldCountdown updateTimerStateWithRemainingSeconds:[oldCountdown getRemainingTime] withTimerState:HyBidTimerState_Pause];
+    [oldCountdown removeFromSuperview];
+    [view setValue:nil forKey:@"skipOverlay"];
+
+    [view addSkipOverlay];
+    [self drainMainQueue];
+
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    XCTAssertNotNil(countdown.superview, @"precondition: a new countdown is on screen");
+    XCTAssertFalse(HyBidIsDrawn(countdown), @"A countdown added during the presentation could turn into an X under the overlay");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (CGPoint)centerOf:(UIView *)subview inView:(UIView *)root {
+    [root layoutIfNeeded];
+    return [subview convertPoint:CGPointMake(CGRectGetMidX(subview.bounds), CGRectGetMidY(subview.bounds)) toView:root];
+}
+
+- (void)test_skOverlayInFlight_tapOnX_staysOnTheX_andClosesNothing {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tapVerveExpandableLinkInView:view];
+    UIButton *closeButton = (UIButton *)[self closeButtonOnScreenInView:view];
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    UIView *tapped = [modal.view hitTest:[self centerOf:closeButton inView:modal.view] withEvent:nil];
+    HyBidTapControl((UIControl *)closeButton);
+    [self tellView:view skOverlayPresentationIsInFlight:NO];
+
+    XCTAssertEqual(tapped, closeButton, @"A tap where the X is would reach the creative and count a click");
+    XCTAssertNotNil([view valueForKey:@"modalVC"], @"A tap on the X during the presentation must not close the ad, now or later");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_skOverlayInFlight_tapOnCountdown_staysOnTheCountdown {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    HyBidSkipOverlay *countdown = [view valueForKey:@"skipOverlay"];
+    UIViewController *modal = [view valueForKey:@"modalVC"];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    UIView *tapped = [modal.view hitTest:[self centerOf:countdown inView:modal.view] withEvent:nil];
+
+    XCTAssertTrue([tapped isDescendantOfView:countdown], @"The countdown turns into the X, so a tap there must not reach the creative");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_skOverlayInFlight_mraidClose_waitsForStoreKit {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+
+    [self sendMRAIDCommand:@"mraid://close" toView:view];
+
+    XCTAssertNotNil([view valueForKey:@"modalVC"], @"Closing now would leave the overlay StoreKit is presenting over the app");
+    [self stopCountdownsAndDismissView:view];
+}
+
+
+- (void)test_skOverlayNoLongerInFlight_runsHeldMRAIDClose {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+    [self sendMRAIDCommand:@"mraid://close" toView:view];
+
+    [self tellView:view skOverlayPresentationIsInFlight:NO];
+
+    XCTAssertNil([view valueForKey:@"modalVC"], @"The creative asked to close, so the ad closes once StoreKit answered");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)holdCreativeCloseOnView:(HyBidMRAIDView *)view {
+    [self tellView:view skOverlayPresentationIsInFlight:YES];
+    [self sendMRAIDCommand:@"mraid://close" toView:view];
+    XCTAssertTrue([[view valueForKey:@"isCloseHeldForSKOverlayPresentation"] boolValue], @"precondition: the close waits for StoreKit");
+}
+
+// A close held for the SKOverlay opening must not let a page that is still loading open while it waits
+- (void)test_skOverlayInFlight_mraidClose_cancelsTheStoreKitRequestOfItsAd {
+    HyBidMRAIDView *view = [self shownFullscreenAdWithSkipOffset:3 isRewarded:NO useCustomClose:NO];
+    Method cancel = class_getInstanceMethod([HyBidSKAdNetworkViewController class], NSSelectorFromString(@"cancelStoreKitRequestForAd:"));
+    IMP original = method_getImplementation(cancel);
+    __block NSUInteger cancelCount = 0;
+    IMP counting = imp_implementationWithBlock(^(id sut, HyBidAd *ad) { cancelCount += 1; });
+    method_setImplementation(cancel, counting);
+
+    [self holdCreativeCloseOnView:view];
+
+    method_setImplementation(cancel, original);
+    imp_removeBlock(counting);
+    XCTAssertEqual(cancelCount, 1, @"The held close must cancel the StoreKit request of its ad");
+    XCTAssertNotNil([view valueForKey:@"modalVC"], @"The close itself still waits for StoreKit");
+    [self stopCountdownsAndDismissView:view];
+}
+
+- (void)test_closeHeld_linkTap_doesNotNavigate {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html><body>ok</body></html>" isInterstitial:YES isEndcard:NO];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    [view setValue:delegate forKey:@"delegate"];
+    [view setValue:@YES forKey:@"bonafideTapObserved"];
+    [self holdCreativeCloseOnView:view];
+
+    WKNavigationAction *action = [self mockNavigationActionWithURL:[NSURL URLWithString:@"https://example.com/navigate"]
+                                                   navigationType:WKNavigationTypeLinkActivated];
+    [self assertDecisionHandlerCalledOnceWithExpectedPolicy:WKNavigationActionPolicyCancel
+                                                     block:^(void (^decisionHandler)(WKNavigationActionPolicy)) {
+        [view webView:[self currentWebViewFromView:view] decidePolicyForNavigationAction:action decisionHandler:decisionHandler];
+    }];
+
+    [verifyCount(delegate, never()) mraidViewNavigate:anything() withURL:anything()];
+}
+
+- (void)test_closeHeld_newWindowLink_doesNotNavigate {
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html><body>ok</body></html>" isInterstitial:YES isEndcard:NO];
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    [view setValue:delegate forKey:@"delegate"];
+    [self holdCreativeCloseOnView:view];
+
+    WKNavigationAction *action = [self mockNavigationActionWithURL:[NSURL URLWithString:@"https://example.com/popup"]
+                                                   navigationType:WKNavigationTypeLinkActivated];
+    // A target="_blank" link or window.open has no target frame
+    [given([action targetFrame]) willReturn:nil];
+    WKWebView *created = [(id<WKUIDelegate>)view webView:[self currentWebViewFromView:view]
+        createWebViewWithConfiguration:[WKWebViewConfiguration new]
+                   forNavigationAction:action
+                        windowFeatures:mock([WKWindowFeatures class])];
+
+    XCTAssertNil(created);
+    [verifyCount(delegate, never()) mraidViewNavigate:anything() withURL:anything()];
+}
+
+- (void)test_closeHeld_mraidOpen_opensNothing {
+    HyBidMRAIDView *view = [self endcardViewWithArmedTimerAndServiceDelegate];
+    id serviceDelegate = [view valueForKey:@"serviceDelegate"];
+    [self holdCreativeCloseOnView:view];
+
+    [view open:@"tel://5551234"];
+
+    [verifyCount(serviceDelegate, never()) mraidServiceCallNumberWithUrlString:anything()];
+    [view stopClickThroughTimer];
+}
+
+- (void)test_closeHeld_clickThroughTimer_doesNotNavigate {
+    id delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewNavigate:withURL:)]) willReturnBool:YES];
+    HyBidMRAIDView *view = [self clickThroughViewWithTimer:@5 suppressAutoClick:NO delegate:delegate];
+    [view setClickThroughTimer];
+    [view oneFingerOneTap];
+    [self holdCreativeCloseOnView:view];
+
+    [view triggerClickThrough];
+
+    [verifyCount(delegate, never()) mraidViewNavigate:anything() withURL:anything()];
+}
+
+
+- (void)test_rewardedPresenter_givesItsMRAIDViewToTheSKOverlay {
+    HyBidMRAIDRewardedPresenter *rewarded = [[HyBidMRAIDRewardedPresenter alloc] initWithAd:[self mockAdForMRAIDView] withSkipOffset:30];
+
+    [rewarded load];
+
+    XCTAssertEqual(rewarded.skOverlayDelegate, [rewarded valueForKey:@"mraidView"],
+                   @"The rewarded MRAID view must learn when the overlay is in flight to hide its X");
+}
+
+
+- (void)test_rewardedMRAIDView_skOverlayShown_doesNotCountAClick {
+    id ad = [self mockAdForMRAIDView];
+    [given([ad getSkAdNetworkModel]) willReturn:[[HyBidSkAdNetworkModel alloc] initWithParameters:@{HyBidSKAdNetworkParameter.click: @YES}]];
+    HyBidMRAIDView *view = [self makeInitializedMRAIDViewWithHTML:@"<html></html>" isInterstitial:YES isEndcard:NO withAd:ad];
+    view.isRewarded = YES;
+    HyBidVASTEventProcessor *processor = mock([HyBidVASTEventProcessor class]);
+    NSObject<HyBidMRAIDViewDelegate> *delegate = mockProtocol(@protocol(HyBidMRAIDViewDelegate));
+    [given([delegate respondsToSelector:@selector(mraidViewDidShowSKOverlayWithClickType:)]) willReturnBool:YES];
+    [view setValue:processor forKey:@"vastEventProcessor"];
+    view.delegate = delegate;
+
+    [(id<HyBidSKOverlayDelegate>)view skOverlayDidShowOnCreative:YES];
+
+    // Rewarded MRAID gets the overlay callbacks only to hide its X; its SKOverlay click is VMI-1944
+    [verifyCount(delegate, never()) mraidViewDidShowSKOverlayWithClickType:HyBidSKOverlayAutomaticCLickVideo];
+    [verifyCount(processor, never()) trackEventWithType:HyBidVASTAdTrackingEventType_click];
 }
 
 @end

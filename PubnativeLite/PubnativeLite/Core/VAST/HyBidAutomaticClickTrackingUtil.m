@@ -5,6 +5,7 @@
 //
 
 #import "HyBidAutomaticClickTrackingUtil.h"
+#import "HyBidVASTEventProcessor+Internal.h"
 #import "HyBidAd.h"
 #import "PNLiteData.h"
 
@@ -13,6 +14,25 @@
 #else
     #import "HyBid-Swift.h"
 #endif
+
+@implementation HyBidClickThrough
+
++ (instancetype)clickThroughWithDeclaredURL:(NSString *)declaredURL type:(HyBidClickThroughType)type {
+    HyBidClickThrough *clickThrough = [[HyBidClickThrough alloc] init];
+    clickThrough->_declaredURL = [declaredURL copy];
+    clickThrough->_type = type;
+    return clickThrough;
+}
+
+- (void)reportOpened:(BOOL)opened {
+    if (![HyBidSDKConfig sharedConfig].reporting || self.declaredURL.length == 0) { return; }
+    NSString *trackerType = self.type == HyBidClickThroughTypeCompanion ? HyBidReportingVASTTrackerType.COMPANION_CLICK_THROUGH : @"ClickThrough";
+    NSString *result = [NSString stringWithFormat:@"%@ - %@", trackerType, opened ? @"opened" : @"failed"];
+    NSDictionary *properties = @{@"type": result, @"data": @{PNLiteData.url: self.declaredURL}};
+    [[HyBid reportingManager] reportVASTTrackerFor:[[HyBidReportingVASTTracker alloc] initWith:trackerType properties:properties]];
+}
+
+@end
 
 @implementation HyBidAutomaticClickTrackingUtil
 
@@ -24,22 +44,37 @@
 + (BOOL)sendClickTrackingURLs:(NSArray<NSString *> *)urls
                 withProcessor:(HyBidVASTEventProcessor *)eventProcessor
                   alreadySent:(BOOL)alreadySent {
-    if (alreadySent || !eventProcessor || ![urls isKindOfClass:[NSArray class]]) {
+    NSArray<NSString *> *validURLs = [self validURLs:urls withProcessor:eventProcessor alreadySent:alreadySent];
+    if (!validURLs) {
         return NO;
     }
-
-    NSMutableArray<NSString *> *validURLs = [NSMutableArray array];
-    for (id url in urls) {
-        if ([url isKindOfClass:[NSString class]] && [(NSString *)url length] > 0) {
-            [validURLs addObject:url];
-        }
-    }
-    if (validURLs.count == 0) {
-        return NO;
-    }
-
     [eventProcessor sendVASTUrls:validURLs withType:HyBidVASTClickTrackingURL];
     return YES;
+}
+
++ (BOOL)sendCompanionClickTrackingURLs:(NSArray<NSString *> *)urls
+                         withProcessor:(HyBidVASTEventProcessor *)eventProcessor
+                           alreadySent:(BOOL)alreadySent {
+    NSArray<NSString *> *validURLs = [self validURLs:urls withProcessor:eventProcessor alreadySent:alreadySent];
+    if (!validURLs) {
+        return NO;
+    }
+    [eventProcessor sendCompanionClickTrackingURLs:validURLs];
+    return YES;
+}
+
+// nil when nothing should be sent
++ (NSArray<NSString *> *)validURLs:(NSArray<NSString *> *)urls
+                     withProcessor:(HyBidVASTEventProcessor *)eventProcessor
+                       alreadySent:(BOOL)alreadySent {
+    if (alreadySent || !eventProcessor || ![urls isKindOfClass:[NSArray class]]) {
+        return nil;
+    }
+
+    NSArray<NSString *> *validURLs = [urls filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id url, NSDictionary *bindings) {
+        return [url isKindOfClass:[NSString class]] && [(NSString *)url length] > 0;
+    }]];
+    return validURLs.count > 0 ? validURLs : nil;
 }
 
 + (BOOL)trackClickEventWithProcessor:(HyBidVASTEventProcessor *)eventProcessor
@@ -49,14 +84,6 @@
     }
     [eventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_click];
     return YES;
-}
-
-+ (void)reportClickThroughURL:(NSString *)url type:(HyBidClickThroughType)type opened:(BOOL)opened {
-    if (type == HyBidClickThroughTypeNone || ![HyBidSDKConfig sharedConfig].reporting || url.length == 0) { return; }
-    NSString *trackerType = type == HyBidClickThroughTypeCompanion ? @"CompanionClickThrough" : @"ClickThrough";
-    NSString *result = [NSString stringWithFormat:@"%@ - %@", trackerType, opened ? @"opened" : @"failed"];
-    NSDictionary *properties = @{@"type": result, @"data": @{PNLiteData.url: url}};
-    [[HyBid reportingManager] reportVASTTrackerFor:[[HyBidReportingVASTTracker alloc] initWith:trackerType properties:properties]];
 }
 
 @end

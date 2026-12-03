@@ -21,12 +21,14 @@
 #import "HyBidSkipOverlay.h"
 #import "HyBidEndCardView+Internal.h"
 #import "HyBidAutomaticClickTrackingUtil.h"
+#import "HyBidVASTEventProcessor+Internal.h"
+#import "HyBidSKOverlayPresentationObserver.h"
 
 #define kContentInfoContainerTag 2343
 #define kIPadOS26ControlTopPadding 44.f
 #define kIPadOS26ControlSidePadding 16.f
 
-@interface HyBidEndCardView () <HyBidMRAIDViewDelegate, HyBidMRAIDServiceDelegate, UIGestureRecognizerDelegate, WKNavigationDelegate, HyBidVASTEventProcessorDelegate, HyBidURLDrillerDelegate, HyBidInterruptionDelegate, HyBidSkipOverlayDelegate>
+@interface HyBidEndCardView () <HyBidMRAIDViewDelegate, HyBidMRAIDServiceDelegate, UIGestureRecognizerDelegate, WKNavigationDelegate, HyBidVASTEventProcessorDelegate, HyBidURLDrillerDelegate, HyBidInterruptionDelegate, HyBidSkipOverlayDelegate, HyBidSKOverlayPresentationObserver>
 
 @property (nonatomic, assign) BOOL hasTrackedEndCardClick;
 @property (nonatomic, assign) BOOL hasTrackedVideoClick;
@@ -42,6 +44,8 @@
 @property (nonatomic, weak) NSObject<HyBidEndCardViewDelegate> *delegate;
 
 @property (nonatomic, strong) HyBidCloseButton *closeButton;
+@property (nonatomic, assign) BOOL isSKOverlayPresentationInFlight;
+@property (nonatomic, assign) BOOL isCloseHeldForSKOverlayPresentation;
 
 @property (nonatomic, strong) HyBidEndCard *endCard;
 
@@ -374,6 +378,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                                                withShouldShowSkipButton:NO
                                                                      ad:self.ad];
         [self.skipOverlay addSkipOverlayViewIn:self delegate:self];
+        self.skipOverlay.inert = self.isSKOverlayPresentationInFlight;
     } else {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -418,6 +423,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
         CGFloat sidePadding = (shouldApplyInsets && placeOnLeading) ? kIPadOS26ControlSidePadding : 0.f;
 
         self.closeButton = [[HyBidCloseButton alloc] initWithRootView:self.rootViewController.view action:@selector(close) target:self showSkipButton:self.withSkipButton ad:self.ad];
+        self.closeButton.inert = self.isSKOverlayPresentationInFlight;
 
         UIView *rootView = self.rootViewController.view;
         NSArray *existingConstraints = [rootView.constraints copy];
@@ -443,44 +449,57 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
     });
 }
 
+- (void)reportEndCardEventWithType:(NSString *)eventType
+{
+    if ([HyBidSDKConfig sharedConfig].reporting) {
+        HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:eventType adFormat:nil properties:nil];
+        [[HyBid reportingManager] reportEventFor:reportingEvent];
+    }
+    [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:eventType ad:self.ad];
+}
+
+- (void)finishClose
+{
+    [self.vastEventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_close];
+    [self.delegate endCardViewCloseButtonTapped];
+    [self reportEndCardEventWithType:self.endCard.isCustomEndCard ? HyBidReportingEventType.CUSTOM_ENDCARD_CLOSE
+                                                                  : HyBidReportingEventType.DEFAULT_ENDCARD_CLOSE];
+}
+
+- (void)dismissRootViewControllerAndFinishClose
+{
+    BOOL rootIsChildWithNothingOnTop = self.rootViewController.parentViewController && !self.rootViewController.presentedViewController;
+    if (rootIsChildWithNothingOnTop) {
+        [self finishClose];
+        return;
+    }
+    [self.rootViewController dismissViewControllerAnimated:NO completion:^{
+        [self finishClose];
+    }];
+}
+
 - (void)close
 {
+    // StoreKit cannot cancel the overlay it is presenting, so the ad closes once StoreKit answered
+    if (self.isSKOverlayPresentationInFlight) {
+        self.isCloseHeldForSKOverlayPresentation = YES;
+        // A page still loading would open over the app while the close waits
+        [HyBidSKAdNetworkViewController.shared cancelStoreKitRequestForAd:self.ad];
+        return;
+    }
     [[HyBidInterruptionHandler shared] deactivateContext:HyBidAdContextEndcard];
     if (!self.withSkipButton) {
         [[NSNotificationCenter defaultCenter] removeObserver:self];
-        [self.rootViewController dismissViewControllerAnimated:NO completion:^{
-            [self.vastEventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_close];
-            [self.delegate endCardViewCloseButtonTapped];
-            if (!self.endCard.isCustomEndCard) {
-                if ([HyBidSDKConfig sharedConfig].reporting) {
-                    HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.DEFAULT_ENDCARD_CLOSE adFormat:nil properties:nil];
-                    [[HyBid reportingManager] reportEventFor:reportingEvent];
-                }
-                
-                [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:HyBidReportingEventType.DEFAULT_ENDCARD_CLOSE
-                                                                            ad:self.ad];
-            } else {
-                if ([HyBidSDKConfig sharedConfig].reporting) {
-                    HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.CUSTOM_ENDCARD_CLOSE adFormat:nil properties:nil];
-                    [[HyBid reportingManager] reportEventFor:reportingEvent];
-                }
-                
-                [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:HyBidReportingEventType.CUSTOM_ENDCARD_CLOSE
-                                                                            ad:self.ad];
-            }
-        }];
+        if ([self.delegate respondsToSelector:@selector(endCardViewWillClose)]) {
+            [self.delegate endCardViewWillClose];
+        }
+        [self dismissRootViewControllerAndFinishClose];
     } else {
         if (self.closeButton != nil) {
             [self.closeButton removeFromSuperview];
         }
         if (!self.endCard.isCustomEndCard) {
-            if ([HyBidSDKConfig sharedConfig].reporting) {
-                HyBidReportingEvent* reportingEvent = [[HyBidReportingEvent alloc]initWith:HyBidReportingEventType.DEFAULT_ENDCARD_SKIP adFormat:nil properties:nil];
-                [[HyBid reportingManager] reportEventFor:reportingEvent];
-            }
-            
-            [[HyBidVASTEventBeaconsManager shared] reportVASTEventWithType:HyBidReportingEventType.DEFAULT_ENDCARD_SKIP
-                                                                        ad:self.ad];
+            [self reportEndCardEventWithType:HyBidReportingEventType.DEFAULT_ENDCARD_SKIP];
         }
         [self.delegate endCardViewSkipButtonTapped];
     }
@@ -745,6 +764,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 
 - (void)endCardViewClicked
 {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self endCardClickedWithType:[self.endCard type] withURL:nil withShouldOpenBrowser:YES];
     [self trackEndCardClick];
     [self.delegate endCardViewClicked: self.shouldTriggerAdClick aakCustomClickAd:self.aakCustomClickAd];
@@ -758,11 +778,17 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 // MARK: - Helper methods
 
 - (void)downloadImageWithURL:(NSURL *)url completionBlock:(void (^)(BOOL succeeded, UIImage *image))completionBlock {
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data,NSURLResponse *response,NSError *error)
+    if (!url) {
+        completionBlock(NO, nil);
+        return;
+    }
+    // The end card image comes from the ad response: download it with a byte limit and decode it to screen size (VMI-1805).
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    CGFloat maximumPixelSize = MAX(screenSize.width, screenSize.height) * [UIScreen mainScreen].scale;
+    [HyBidImageLoader downloadDataFrom:url maximumByteCount:HyBidImageLoader.imageMaximumByteCount completion:^(NSData *data, NSURLResponse *response, NSError *error)
       {
           if (!error && data.length > 0) {
-              UIImage *image = [[UIImage alloc] initWithData:data];
+              UIImage *image = [HyBidImageLoader downsampledImageWith:data maximumPixelSize:maximumPixelSize];
               if (image) {
                   completionBlock(YES, image);
               } else {
@@ -782,7 +808,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                errorCode:error.code];
               completionBlock(NO, nil);
           }
-      }] resume];
+      }];
 }
 
 #pragma mark HyBidMRAIDViewDelegate
@@ -858,12 +884,11 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
     
     NSNumber *assetGroupID = self.ad.isUsingOpenRTB ? self.ad.openRTBAssetGroupID : self.ad.assetGroupID;
     BOOL isTheAdVast = assetGroupID.intValue == VAST_MRECT ||
-                       assetGroupID.intValue == VAST_INTERSTITIAL ||
-                       assetGroupID.intValue == VAST_REWARDED ? YES : NO;
+                       assetGroupID.intValue == VAST_INTERSTITIAL ? YES : NO;
     
     if ((self.vastAd == nil && isTheAdVast) || self.shouldTriggerAdClick) {
         if ([[self.endCard clickTrackings] count] > 0) {
-            [self.vastEventProcessor sendVASTUrls:[self.endCard clickTrackings] withType:HyBidVASTClickTrackingURL];
+            [self.vastEventProcessor sendCompanionClickTrackingURLs:[self.endCard clickTrackings]];
         }
         return;
     }
@@ -885,10 +910,15 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
     HyBidDeeplinkHandler *deeplinkHandler = [[HyBidDeeplinkHandler alloc] initWithLink:self.ad.link];
     NSDictionary *trackersDictionary = [self gettingTrackingAndThroughClickURLWith:endCardType];
     NSMutableArray<NSString *> *trackingClickURLs = [trackersDictionary objectForKey: @"trackingClickURLs"];
+    NSMutableArray<NSString *> *companionTrackingClickURLs = [trackersDictionary objectForKey: @"companionTrackingClickURLs"];
     NSString *throughClickURL = [trackersDictionary objectForKey: @"throughClickURL"];
+    HyBidClickThrough *clickThrough = [trackersDictionary objectForKey: @"clickThrough"];
     
     if (trackingClickURLs && [trackingClickURLs count] > 0) {
         [self.vastEventProcessor sendVASTUrls:trackingClickURLs withType:HyBidVASTClickTrackingURL];
+    }
+    if (companionTrackingClickURLs && [companionTrackingClickURLs count] > 0) {
+        [self.vastEventProcessor sendCompanionClickTrackingURLs:companionTrackingClickURLs];
     }
     
     [self.vastEventProcessor trackEventWithType:HyBidVASTAdTrackingEventType_click];
@@ -909,7 +939,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
             }
             if(endCardType == HyBidEndCardType_STATIC) {
                 if (throughClickURL != nil) {
-                    [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeCompanion delegate:self];
+                    [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:clickThrough delegate:self];
                 }
             } else {
                 [[HyBidURLDriller alloc] startDrillWithURLString:url delegate:self];
@@ -923,7 +953,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 
         } else if (deeplinkHandler.isCapable) {
             NSString *clickthrough = (endCardType == HyBidEndCardType_STATIC) ? throughClickURL : url;
-            [deeplinkHandler openWithNavigationType:self.ad.navigationMode clickthroughURL:clickthrough clickThroughType:(endCardType == HyBidEndCardType_STATIC ? HyBidClickThroughTypeCompanion : HyBidClickThroughTypeNone)];
+            [deeplinkHandler openWithNavigationType:self.ad.navigationMode clickthroughURL:clickthrough clickThrough:(endCardType == HyBidEndCardType_STATIC ? clickThrough : nil)];
         } else {
             if(endCardType == HyBidEndCardType_STATIC) {
                 if (throughClickURL != nil) {
@@ -931,7 +961,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                     if(!canOpenURL){
                         throughClickURL = [throughClickURL stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet  URLQueryAllowedCharacterSet]];
                     }
-                    [self navigationToURL:throughClickURL shouldOpenBrowser:shouldOpenBrowser navigationType:self.ad.navigationMode clickThroughType:HyBidClickThroughTypeCompanion];
+                    [self navigationToURL:throughClickURL shouldOpenBrowser:shouldOpenBrowser navigationType:self.ad.navigationMode clickThrough:clickThrough];
                 }
             } else {
                 [self determineIfAdClickIsTriggeredWithURL:url withShouldOpenBrowser:shouldOpenBrowser];
@@ -944,7 +974,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                 if(!canOpenURL){
                     throughClickURL = [throughClickURL stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet  URLQueryAllowedCharacterSet]];
                 }
-                [self navigationToURL:throughClickURL shouldOpenBrowser:shouldOpenBrowser navigationType:self.ad.navigationMode clickThroughType:HyBidClickThroughTypeCompanion];
+                [self navigationToURL:throughClickURL shouldOpenBrowser:shouldOpenBrowser navigationType:self.ad.navigationMode clickThrough:clickThrough];
             }
         } else {
             [self determineIfAdClickIsTriggeredWithURL:url withShouldOpenBrowser:shouldOpenBrowser];
@@ -953,10 +983,10 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 }
 
 - (void)navigationToURL:(NSString *)url shouldOpenBrowser:(BOOL)shouldOpenBrowser navigationType:(NSString *)navigationType {
-    [self navigationToURL:url shouldOpenBrowser:shouldOpenBrowser navigationType:navigationType clickThroughType:HyBidClickThroughTypeNone];
+    [self navigationToURL:url shouldOpenBrowser:shouldOpenBrowser navigationType:navigationType clickThrough:nil];
 }
 
-- (void)navigationToURL:(NSString *)url shouldOpenBrowser:(BOOL)shouldOpenBrowser navigationType:(NSString *)navigationType clickThroughType:(HyBidClickThroughType)clickThroughType {
+- (void)navigationToURL:(NSString *)url shouldOpenBrowser:(BOOL)shouldOpenBrowser navigationType:(NSString *)navigationType clickThrough:(HyBidClickThrough *)clickThrough {
     if (!shouldOpenBrowser ||
         ![url isKindOfClass:[NSString class]] ||
         url.length == 0) {
@@ -980,10 +1010,10 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 
     if (navigation == HyBidWebBrowserNavigationInternal) {
         [HyBidInternalWebBrowser.shared navigateToURL:targetURL.absoluteString];
-        [HyBidAutomaticClickTrackingUtil reportClickThroughURL:targetURL.absoluteString type:clickThroughType opened:YES];
+        [clickThrough reportOpened:YES];
     } else {
         [[UIApplication sharedApplication] openURL:targetURL options:@{} completionHandler:^(BOOL success) {
-            [HyBidAutomaticClickTrackingUtil reportClickThroughURL:targetURL.absoluteString type:clickThroughType opened:success];
+            [clickThrough reportOpened:success];
             [self.delegate endCardViewRedirectedWithSuccess:success];
         }];
     }
@@ -994,6 +1024,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
     NSMutableArray<HyBidVASTVideoClicks *> *videoClicks = [NSMutableArray new];
     HyBidVASTCompanionAds *companionAds;
     NSString *throughClickURL;
+    HyBidClickThroughType throughClickType = HyBidClickThroughTypeCompanion;
     
     if ([[self.endCard clickThrough] length] > 0) {
         throughClickURL = [self.endCard clickThrough];
@@ -1008,6 +1039,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                 NSString *clickThrough = [[companion companionClickThrough] content];
                 if ([clickThrough length] != 0){
                     throughClickURL = [[companion companionClickThrough] content];
+                    throughClickType = HyBidClickThroughTypeCompanion;
                 }
             }
         }
@@ -1018,6 +1050,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
             
             if([[videoClicksObject clickThrough] content] != nil && [throughClickURL length] == 0) {
                 throughClickURL = [[videoClicksObject clickThrough] content];
+                throughClickType = HyBidClickThroughTypeVideo;
             }
         }
     }
@@ -1041,19 +1074,25 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                                         : companionClicksThroughOfLastInline.firstObject;
     if (lastCompanionClickThrough && lastCompanionClickThrough.length != 0) {
         throughClickURL = lastCompanionClickThrough;
+        throughClickType = HyBidClickThroughTypeCompanion;
     }
     
     if (self.vastVideoClicksTracking && self.vastVideoClicksTracking.count > 0) {
         [trackingClickURLs addObjectsFromArray: [[self.vastVideoClicksTracking reverseObjectEnumerator] allObjects]];
     }
     
+    NSMutableArray<NSString *> *companionTrackingClickURLs = [[NSMutableArray alloc] init];
     if (self.vastCompanionsClicksTracking && self.vastCompanionsClicksTracking.count > 0) {
-        [trackingClickURLs addObjectsFromArray: [[self.vastCompanionsClicksTracking reverseObjectEnumerator] allObjects]];
+        [companionTrackingClickURLs addObjectsFromArray: [[self.vastCompanionsClicksTracking reverseObjectEnumerator] allObjects]];
     }
     
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     if (trackingClickURLs) { values[@"trackingClickURLs"] = trackingClickURLs; }
-    if (throughClickURL) { values[@"throughClickURL"] = throughClickURL; }
+    values[@"companionTrackingClickURLs"] = companionTrackingClickURLs;
+    if (throughClickURL) {
+        values[@"throughClickURL"] = throughClickURL;
+        values[@"clickThrough"] = [HyBidClickThrough clickThroughWithDeclaredURL:throughClickURL type:throughClickType];
+    }
     
     return values;
 }
@@ -1143,6 +1182,11 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 - (void)triggerShowStorekitPage {
     self.delayTimer = nil;
     self.storekitDelayTimeElapsed = 0;
+    // The ad is closing once StoreKit answers (VMI-1930), so the SDK's own App Store page must not open over the app
+    if (self.isCloseHeldForSKOverlayPresentation) {
+        [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Not opening the App Store page: the ad's close waits for the SKOverlay presentation."];
+        return;
+    }
     [self showStorekitPage:[self.endCard type] withURL:nil withShouldOpenBrowser:YES];
 }
 
@@ -1268,7 +1312,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 }
 
 - (void)trackEndCardClickIfNeeded {
-    if ([HyBidAutomaticClickTrackingUtil sendClickTrackingURLs:[self.endCard clickTrackings]
+    if ([HyBidAutomaticClickTrackingUtil sendCompanionClickTrackingURLs:[self.endCard clickTrackings]
                                                 withProcessor:self.vastEventProcessor
                                                   alreadySent:self.hasTrackedEndCardClick]) {
         self.hasTrackedEndCardClick = YES;
@@ -1312,7 +1356,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                 
                 [HyBidStoreKitUtils insertFidelitiesIntoDictionaryIfNeeded:productParams];
                 if ([productParams count] > 0 && [skAdNetworkModel isSKAdNetworkIDVisible:productParams] && throughClickURL) {
-                    [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeVideo delegate:self];
+                    [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:[HyBidClickThrough clickThroughWithDeclaredURL:throughClickURL type:HyBidClickThroughTypeVideo] delegate:self];
                 }
             }
         }
@@ -1334,6 +1378,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 }
 
 - (void)mraidViewNavigate:(HyBidMRAIDView *)mraidView withURL:(NSURL *)url {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     
     if ([url.absoluteString isEqualToString: replayURLFlag] && [self.delegate respondsToSelector:@selector(endCardViewReplayButtonClicked)]){
         [self.delegate endCardViewReplayButtonClicked];
@@ -1359,6 +1404,10 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 {
     if ([navigationAction navigationType] == WKNavigationTypeLinkActivated) {        
+        if ([self isCreativeClickIgnoredWhileCloseIsHeld]) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            return;
+        }
         [webView evaluateJavaScript:@"document.getElementsByTagName('html')[0].innerHTML" completionHandler:^(id innerHTML, NSError *error) {
             NSString *regexExp = @"(?<=<a href=\").*?(?=\")";
             NSError *regexError = NULL;
@@ -1396,27 +1445,33 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 #pragma mark HyBidMRAIDServiceDelegate
 
 - (void)mraidServiceCallNumberWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self.serviceProvider callNumber:urlString];
 }
 
 - (void)mraidServiceSendSMSWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self.serviceProvider sendSMS:urlString];
 }
 
 - (void)mraidServiceOpenBrowserWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self endCardClickedWithType:[self.endCard type] withURL:urlString withShouldOpenBrowser:YES];
     [self.delegate endCardViewClicked: self.shouldTriggerAdClick aakCustomClickAd:self.aakCustomClickAd];
 }
 
 - (void)mraidServicePlayVideoWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self.serviceProvider playVideo:urlString];
 }
 
 - (void)mraidServiceStorePictureWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self.serviceProvider storePicture:urlString];
 }
 
 - (void)mraidServiceTrackingEndcardWithUrlString:(NSString *)urlString {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     [self endCardClickedWithType:[self.endCard type] withURL:urlString withShouldOpenBrowser:self.shouldOpenBrowser];
     [self.delegate endCardViewClicked: self.shouldTriggerAdClick aakCustomClickAd:self.aakCustomClickAd];
 }
@@ -1507,7 +1562,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                 NSArray<NSString *> *companionClickTrackingURLs = [self.vastCompanionsClicksTracking isKindOfClass:[NSArray class]]
                     ? [[self.vastCompanionsClicksTracking reverseObjectEnumerator] allObjects]
                     : nil;
-                if ([HyBidAutomaticClickTrackingUtil sendClickTrackingURLs:companionClickTrackingURLs
+                if ([HyBidAutomaticClickTrackingUtil sendCompanionClickTrackingURLs:companionClickTrackingURLs
                                                             withProcessor:self.vastEventProcessor
                                                               alreadySent:self.hasTrackedCompanionClick]) {
                     self.hasTrackedCompanionClick = YES;
@@ -1523,7 +1578,7 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
                     
                     [HyBidStoreKitUtils insertFidelitiesIntoDictionaryIfNeeded:productParams];
                     if ([productParams count] > 0 && [skAdNetworkModel isSKAdNetworkIDVisible:productParams] && throughClickURL) {
-                        [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL type:HyBidClickThroughTypeCompanion delegate:self];
+                        [[HyBidURLDriller alloc] startClickThroughDrillWithURLString:throughClickURL clickThrough:[trackersDictionary objectForKey: @"clickThrough"] delegate:self];
                     }
                 }
             }
@@ -1547,11 +1602,35 @@ NSString * const replayURLFlag = @"https://customendcard.verve.com/replay";
 }
 
 - (void)customCTADidClick {
+    if ([self isCreativeClickIgnoredWhileCloseIsHeld]) { return; }
     if ([self.delegate respondsToSelector:@selector(endCardViewCustomCTAClicked)]) {
         [self.delegate endCardViewCustomCTAClicked];
     }
 }
 
+
+// The end card asked to close and the close waits for StoreKit, so nothing the user opens on it counts as a click.
+// The SKOverlay automatic click still counts: the close waits so the overlay shows first and keeps that click.
+- (BOOL)isCreativeClickIgnoredWhileCloseIsHeld {
+    if (!self.isCloseHeldForSKOverlayPresentation) { return NO; }
+    [HyBidLogger debugLogFromClass:NSStringFromClass([self class]) fromMethod:NSStringFromSelector(_cmd) withMessage:@"Ignoring an end card click: the close waits for the SKOverlay presentation."];
+    return YES;
+}
+
+- (void)dropCloseHeldForSKOverlayPresentation {
+    self.isCloseHeldForSKOverlayPresentation = NO;
+}
+
+- (void)skOverlayPresentationInFlightDidChange:(BOOL)isInFlight {
+    self.isSKOverlayPresentationInFlight = isInFlight;
+    // Not drawn and inert rather than hidden: a hidden X lets the tap reach the end card, which counts a click
+    self.closeButton.inert = isInFlight;
+    self.skipOverlay.inert = isInFlight;
+    if (!isInFlight && self.isCloseHeldForSKOverlayPresentation) {
+        self.isCloseHeldForSKOverlayPresentation = NO;
+        [self close];
+    }
+}
 
 #pragma mark - HyBidSkipOverlayDelegate
 

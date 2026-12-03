@@ -64,6 +64,12 @@
     return nil;
 }
 
+- (BOOL)hasLinearOrNonLinearAds
+{
+    return [[self.creativeXMLElement query:@"/Linear"] count] > 0
+        || [[self.creativeXMLElement query:@"/NonLinearAds"] count] > 0;
+}
+
 - (HyBidVASTCompanionAds *)companionAds
 {
     if ([[self.creativeXMLElement query:@"/CompanionAds"] count] > 0) {

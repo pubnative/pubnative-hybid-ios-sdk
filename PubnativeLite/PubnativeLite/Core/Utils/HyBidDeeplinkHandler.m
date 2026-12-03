@@ -67,12 +67,12 @@
 }
 
 - (void)openWithNavigationType:(NSString *)navigationType clickthroughURL:(NSString * _Nullable)clickthroughURL {
-    [self openWithNavigationType:navigationType clickthroughURL:clickthroughURL clickThroughType:HyBidClickThroughTypeNone];
+    [self openWithNavigationType:navigationType clickthroughURL:clickthroughURL clickThrough:nil];
 }
 
 - (void)openWithNavigationType:(NSString *)navigationType
                clickthroughURL:(NSString * _Nullable)clickthroughURL
-              clickThroughType:(HyBidClickThroughType)clickThroughType {
+                  clickThrough:(HyBidClickThrough * _Nullable)clickThrough {
     if (!self.isCapable) { return; }
 
     [[UIApplication sharedApplication] openURL:self.deeplinkURL
@@ -82,28 +82,28 @@
 
         // Priority 2: Use fallbackURL from Link Meta if available
         if (self.fallbackURL) {
-            [self openUrlInBrowser:[self.fallbackURL absoluteString] navigationType:navigationType clickThroughType:HyBidClickThroughTypeNone];
+            [self openUrlInBrowser:[self.fallbackURL absoluteString] navigationType:navigationType clickThrough:nil];
         }
         // Priority 3: Use VAST/MRAID clickthrough URL if fallbackURL is missing
         else if (clickthroughURL.length > 0) {
-            [self openUrlInBrowser:clickthroughURL navigationType:navigationType clickThroughType:clickThroughType];
+            [self openUrlInBrowser:clickthroughURL navigationType:navigationType clickThrough:clickThrough];
         }
     }];
 }
 
-- (void)openUrlInBrowser:(NSString*) url navigationType:(NSString *)navigationType clickThroughType:(HyBidClickThroughType)clickThroughType {
+- (void)openUrlInBrowser:(NSString*) url navigationType:(NSString *)navigationType clickThrough:(HyBidClickThrough *)clickThrough {
     NSURL *targetURL = url ? [NSURL URLWithString:url] : nil;
     if (!targetURL) { return; }
     HyBidWebBrowserNavigation navigation = [HyBidInternalWebBrowser.shared webBrowserNavigationBehaviourFromString: navigationType];
     
     if (navigation == HyBidWebBrowserNavigationInternal) {
         [HyBidInternalWebBrowser.shared navigateToURL:url];
-        [HyBidAutomaticClickTrackingUtil reportClickThroughURL:url type:clickThroughType opened:YES];
+        [clickThrough reportOpened:YES];
     } else {
         [[UIApplication sharedApplication] openURL:targetURL
                                            options:@{}
                                  completionHandler:^(BOOL success) {
-            [HyBidAutomaticClickTrackingUtil reportClickThroughURL:url type:clickThroughType opened:success];
+            [clickThrough reportOpened:success];
         }];
     }
 }

@@ -32,6 +32,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self addShowStoreProductButtonBelowView:self.showAdButton];
     
     switch (self.placement) {
         case HyBidDemoAppPlacementBanner:
@@ -126,6 +127,7 @@
 
 - (void)adViewDidLoad:(HyBidAdView *)adView {
     NSLog(@"Banner Ad View did load:");
+    [self setStoreProductAd:adView.ad adFormat:HyBidReportingAdFormat.BANNER];
     self.showAdButton.hidden = NO;
     self.debugButton.hidden = NO;
 }
@@ -148,6 +150,7 @@
 
 - (void)interstitialDidLoad {
     NSLog(@"Interstitial did load");
+    [self setStoreProductAd:self.interstitialAd.ad adFormat:HyBidReportingAdFormat.FULLSCREEN];
     self.showAdButton.hidden = NO;
     self.debugButton.hidden = NO;
 }
@@ -174,6 +177,7 @@
 
 -(void)rewardedDidLoad {
     NSLog(@"Rewarded did load");
+    [self setStoreProductAd:self.rewardedAd.ad adFormat:HyBidReportingAdFormat.REWARDED];
     self.showAdButton.hidden = NO;
     self.debugButton.hidden = NO;
 }

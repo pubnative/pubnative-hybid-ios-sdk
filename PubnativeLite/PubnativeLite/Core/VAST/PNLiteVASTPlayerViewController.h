@@ -59,7 +59,7 @@ typedef enum {
 @property (nonatomic, assign) NSTimeInterval loadTimeout;
 @property (nonatomic, assign) BOOL canResize;
 @property (nonatomic, assign) BOOL closeOnFinish;
-@property (nonatomic, strong) NSObject<PNLiteVASTPlayerViewControllerDelegate> *delegate;
+@property (nonatomic, weak) NSObject<PNLiteVASTPlayerViewControllerDelegate> *delegate;
 @property (nonatomic, strong) HyBidVideoAdCacheItem *videoAdCacheItem;
 @property (nonatomic, strong) HyBidSkipOffset *skipOffset;
 @property (nonatomic, weak) NSObject<HyBidCustomCTAViewDelegate> *customCTADelegate;
@@ -70,8 +70,19 @@ typedef enum {
 - (void)loadWithVastUrl:(NSURL*)url;
 - (void)loadWithVastString:(NSString*)vast;
 - (void)loadWithVideoAdCacheItem:(HyBidVideoAdCacheItem*)videoAdCacheItem;
+// Loads the ad model's own cache item, else the zone's cached item, else its VAST string.
+// Returns the cache item it loaded; a failed load can clear the player's own reference before this returns.
+- (HyBidVideoAdCacheItem *)loadAdModel;
 - (void)play;
 - (void)pause;
 - (void)stop;
+- (void)close;
+- (void)embedInParentViewController:(UIViewController *)parentViewController containerView:(UIView *)containerView;
+// For the fullscreen view controller that hosts the player: an app screen presented over it pauses the ad instead of closing it (VMI-1946).
+// The host passes every present through both: the first before its super call (it gives the completion to pass on), the second right after it
+- (void (^)(void))hostViewController:(UIViewController *)hostViewController willPresentViewController:(UIViewController *)viewController completion:(void (^)(void))completion;
+- (void)hostViewController:(UIViewController *)hostViewController didAskToPresentViewController:(UIViewController *)viewController;
+- (void)hostViewControllerDidAppear:(UIViewController *)hostViewController;
+- (void)hostViewControllerDidDisappear:(UIViewController *)hostViewController;
 
 @end

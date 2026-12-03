@@ -196,7 +196,13 @@
 }
 
 - (BOOL)mraidViewShouldResize:(HyBidMRAIDView *)mraidView toPosition:(CGRect)position allowOffscreen:(BOOL)allowOffscreen {
-    return allowOffscreen;
+    if (allowOffscreen) {
+        return YES;
+    }
+    // HyBidMRAIDView moves the frame inside the root view's safe area when it fits,
+    // so a frame that is still outside that area is too big for it.
+    UIView *rootView = mraidView.rootViewController.view;
+    return rootView != nil && CGRectContainsRect(UIEdgeInsetsInsetRect(rootView.bounds, rootView.safeAreaInsets), position);
 }
 
 #pragma mark HyBidMRAIDServiceDelegate
