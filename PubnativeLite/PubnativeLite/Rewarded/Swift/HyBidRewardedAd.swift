@@ -48,14 +48,14 @@ public class HyBidRewardedAd: NSObject {
     private weak var delegate: HyBidRewardedAdDelegate?
     private var rewardedPresenter: HyBidRewardedPresenter?
     private var rewardedAdRequest: HyBidRewardedAdRequest?
-    private var htmlSkipOffset: HyBidSkipOffset?
+    private(set) var htmlSkipOffset: HyBidSkipOffset?
     private var initialLoadTimestamp: TimeInterval?
     private var initialRenderTimestamp: TimeInterval?
     private var loadReportingProperties: [String: String] = [:]
     private var renderReportingProperties: [String: String] = [:]
     private var renderErrorReportingProperties: [String: String] = [:]
     private var sessionReportingProperties: [String: Any] = [:]
-    private var closeOnFinish = false
+    private(set) var closeOnFinish = false
     private var adSessionData: HyBidAdSessionData?
     
     func cleanUp() {
@@ -427,17 +427,26 @@ extension HyBidRewardedAd {
         }
     }
     
+    /// Applies the ad's settings (skip offset, close on finish, watermark) and renders it.
+    /// Both load paths go through here: a direct request and signal data (MAX bidding, Smaato).
+    func adDidLoad(_ ad: HyBidAd) {
+        self.ad = ad
+        // Start from the defaults, so an ad that omits a setting doesn't inherit the previous ad's value.
+        self.htmlSkipOffset = HyBidConstants.rewardedHtmlSkipOffset
+        self.closeOnFinish = HyBidConstants.rewardedCloseOnFinish
+        self.determineSkipOffsetValuesFor(ad)
+        self.ad?.adType = Int(kHyBidAdTypeVideo)
+        self.ad?.mediationWatermarkData = self.mediationWatermarkData
+        self.determineCloseOnFinishFor(ad)
+        self.renderAd(ad: ad)
+    }
+
     func request(_ request: HyBidAdRequest, didLoadWithAd ad: HyBidAd?) {
         let message = "Ad Request \(String(describing: request)) loaded with ad \(String(describing: ad))"
         HyBidLogger.debugLog(fromClass: String(describing: HyBidRewardedAd.self), fromMethod: #function, withMessage: message)
-        
+
         if let ad = ad {
-            self.ad = ad
-            self.determineSkipOffsetValuesFor(ad)
-            self.ad?.adType = Int(kHyBidAdTypeVideo)
-            self.ad?.mediationWatermarkData = self.mediationWatermarkData
-            self.determineCloseOnFinishFor(ad)
-            self.renderAd(ad: ad)
+            self.adDidLoad(ad)
         } else {
             self.invokeDidFailWithError(error: NSError.hyBidNullAd())
         }
@@ -500,9 +509,14 @@ extension HyBidRewardedAd {
 // MARK: - HyBidSignalDataProcessorDelegate
 extension HyBidRewardedAd {
     func signalDataDidFinish(with ad: HyBidAd) {
-        self.ad = ad
-        self.ad?.adType = Int(kHyBidAdTypeVideo)
-        self.renderAd(ad: ad)
+        // Inline content is processed on the caller's thread; apply the ad's settings on main, like HyBidAdView.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.signalDataDidFinish(with: ad)
+            }
+            return
+        }
+        self.adDidLoad(ad)
     }
     
     func signalDataDidFailWithError(_ error: Error) {

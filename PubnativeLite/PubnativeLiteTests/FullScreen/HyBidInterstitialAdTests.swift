@@ -300,6 +300,105 @@ final class HyBidInterstitialAdTests: XCTestCase {
                        HyBidSkipOffset.DEFAULT_HTML_SKIP_OFFSET)
     }
 
+    // MARK: - Ad settings on the signal data path (VMI-2126)
+
+    func testSignalDataDidFinish_appliesCloseInterAfterFinished() {
+        let ad = adWithRemoteConfigs(["close_inter_after_finished": true])
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertTrue(interstitial.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_closeInterAfterFinishedFalse_keepsEndCardBehaviour() {
+        let ad = adWithRemoteConfigs(["close_inter_after_finished": false])
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertFalse(interstitial.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_appliesHtmlSkipOffset() {
+        let ad = adWithRemoteConfigs(["html_skip_offset": 1])
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertEqual(interstitial.htmlSkipOffset?.offset?.intValue, 1)
+    }
+
+    func testSignalDataDidFinish_appliesPcHtmlSkipOffset() {
+        let ad = adWithRemoteConfigs(["pc_html_skip_offset": 7], bundleID: "123456")
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertEqual(interstitial.htmlSkipOffset?.offset?.intValue, 7)
+    }
+
+    func testSignalDataDidFinish_appliesVideoSkipOffset() {
+        let ad = adWithRemoteConfigs(["video_skip_offset": 4])
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertEqual(interstitial.videoSkipOffset?.offset?.intValue, 4)
+    }
+
+    func testSignalDataDidFinish_appliesMediationWatermark() {
+        let watermark = Data([0x01, 0x02])
+        interstitial.setMediationWatermark(watermark)
+        let ad = adWithRemoteConfigs([:])
+        interstitial.signalDataDidFinish(with: ad)
+        XCTAssertEqual(interstitial.ad?.mediationWatermarkData, watermark)
+    }
+
+    /// Records the thread renderAd is first entered on, without rendering.
+    private final class FirstRenderThreadInterstitialAd: HyBidInterstitialAd {
+        var firstRenderOnMain: Bool?
+        var rendered: XCTestExpectation?
+        override func renderAd(ad: HyBidAd) {
+            guard firstRenderOnMain == nil else { return }
+            firstRenderOnMain = Thread.isMainThread
+            rendered?.fulfill()
+        }
+    }
+
+    func testSignalDataDidFinish_calledFromBackgroundThread_appliesSettingsOnMain() {
+        let spy = FirstRenderThreadInterstitialAd(zoneID: "test-zone", andWith: delegate)
+        let rendered = expectation(description: "renderAd entered")
+        spy.rendered = rendered
+        let ad = adWithRemoteConfigs(["close_inter_after_finished": true])
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            spy.signalDataDidFinish(with: ad)
+        }
+
+        wait(for: [rendered], timeout: 5)
+        XCTAssertEqual(spy.firstRenderOnMain, true, "settings and render must run on main, not on the caller's thread")
+        XCTAssertTrue(spy.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_secondAdWithoutSettings_doesNotInheritFirstAdsValues() {
+        interstitial.signalDataDidFinish(with: adWithRemoteConfigs(["close_inter_after_finished": true,
+                                                                   "html_skip_offset": 12]))
+        XCTAssertTrue(interstitial.closeOnFinish)
+
+        interstitial.signalDataDidFinish(with: adWithRemoteConfigs([:]))
+        let defaults = HyBidInterstitialAd(zoneID: "test-zone", andWith: delegate)
+        XCTAssertEqual(interstitial.closeOnFinish, defaults.closeOnFinish)
+        XCTAssertEqual(interstitial.htmlSkipOffset?.offset, defaults.htmlSkipOffset?.offset)
+    }
+
+    func testRequest_secondAdWithoutSettings_doesNotInheritFirstAdsValues() {
+        interstitial.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs(["close_inter_after_finished": true,
+                                                                                  "html_skip_offset": 12]))
+        interstitial.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs([:]))
+        let defaults = HyBidInterstitialAd(zoneID: "test-zone", andWith: delegate)
+        XCTAssertEqual(interstitial.closeOnFinish, defaults.closeOnFinish)
+        XCTAssertEqual(interstitial.htmlSkipOffset?.offset, defaults.htmlSkipOffset?.offset)
+    }
+
+    func testSignalDataAndRequestPaths_applyTheSameSettings() {
+        let configs: [String: Any] = ["close_inter_after_finished": true,
+                                      "html_skip_offset": 2,
+                                      "video_skip_offset": 5]
+        let viaRequest = HyBidInterstitialAd(zoneID: "test-zone", andWith: delegate)
+        viaRequest.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs(configs))
+        interstitial.signalDataDidFinish(with: adWithRemoteConfigs(configs))
+
+        XCTAssertEqual(interstitial.closeOnFinish, viaRequest.closeOnFinish)
+        XCTAssertEqual(interstitial.htmlSkipOffset?.offset, viaRequest.htmlSkipOffset?.offset)
+        XCTAssertEqual(interstitial.videoSkipOffset?.offset, viaRequest.videoSkipOffset?.offset)
+    }
+
     func testDetermineVideoSkipOffset_nonNumeric_fallsBackToDefault() {
         let ad = adWithRemoteConfigs(["video_skip_offset": "ninety"])
         interstitial.determineVideoSkipOffSetFor(ad)

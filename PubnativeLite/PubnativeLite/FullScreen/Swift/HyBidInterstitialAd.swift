@@ -54,7 +54,7 @@ public class HyBidInterstitialAd: NSObject {
     private var renderReportingProperties: [String: Any] = [:]
     private var renderErrorReportingProperties: [String: Any] = [:]
     private var sessionReportingProperties: [String: Any] = [:]
-    private var closeOnFinish = false
+    private(set) var closeOnFinish = false
     private var adSessionData: HyBidAdSessionData?
     
     func cleanUp() {
@@ -493,16 +493,26 @@ extension HyBidInterstitialAd {
         }
     }
     
+    /// Applies the ad's settings (skip offsets, close on finish, watermark) and renders it.
+    /// Both load paths go through here: a direct request and signal data (MAX bidding, Smaato).
+    func adDidLoad(_ ad: HyBidAd) {
+        self.ad = ad
+        // Start from the defaults, so an ad that omits a setting doesn't inherit the previous ad's value.
+        // No reset for videoSkipOffset: determineVideoSkipOffSetFor sets it for every ad.
+        self.htmlSkipOffset = HyBidConstants.interstitialHtmlSkipOffset
+        self.closeOnFinish = HyBidConstants.interstitialCloseOnFinish
+        self.determineSkipOffsetValuesFor(ad)
+        self.determineCloseOnFinishFor(ad)
+        self.ad?.mediationWatermarkData = self.mediationWatermarkData
+        self.renderAd(ad: ad)
+    }
+
     func request(_ request: HyBidAdRequest, didLoadWithAd ad: HyBidAd?) {
         let message = "Ad Request \(String(describing: request)) loaded with ad \(String(describing: ad))"
         HyBidLogger.debugLog(fromClass: String(describing: HyBidInterstitialAd.self), fromMethod: #function, withMessage: message)
         
         if let ad = ad {
-            self.ad = ad
-            self.determineSkipOffsetValuesFor(ad)
-            self.determineCloseOnFinishFor(ad)
-            self.ad?.mediationWatermarkData = self.mediationWatermarkData
-            self.renderAd(ad: ad)
+            self.adDidLoad(ad)
         } else {
             self.invokeDidFailWithError(error: NSError.hyBidNullAd())
         }
@@ -568,8 +578,14 @@ extension HyBidInterstitialAd {
 
 extension HyBidInterstitialAd {
     func signalDataDidFinish(with ad: HyBidAd) {
-        self.ad = ad
-        self.renderAd(ad: ad)
+        // Inline content is processed on the caller's thread; apply the ad's settings on main, like HyBidAdView.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.signalDataDidFinish(with: ad)
+            }
+            return
+        }
+        self.adDidLoad(ad)
     }
     
     func signalDataDidFailWithError(_ error: Error) {

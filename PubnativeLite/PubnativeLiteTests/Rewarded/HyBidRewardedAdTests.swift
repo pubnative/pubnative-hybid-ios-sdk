@@ -255,4 +255,94 @@ final class HyBidRewardedAdTests: XCTestCase {
         XCTAssertFalse(events.contains(where: { $0.eventType == EventType.LOAD_FAIL }))
         XCTAssertEqual(events.filter(isThisRefusal).count, 1)
     }
+
+    // MARK: - Ad settings on the signal data path (VMI-2126)
+
+    private func adWithRemoteConfigs(_ jsondata: [String: Any]) -> HyBidAd {
+        let adDictionary: [String: Any] = ["assetgroupid": 15,
+                                           "assets": [],
+                                           "meta": [["type": "remoteconfigs",
+                                                     "data": ["jsondata": jsondata]]]]
+        return HyBidAd(data: HyBidAdModel(dictionary: adDictionary), withZoneID: "1")
+    }
+
+    func testSignalDataDidFinish_appliesCloseRewardAfterFinished() {
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs(["close_reward_after_finished": true]))
+        XCTAssertTrue(rewarded.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_closeRewardAfterFinishedFalse_keepsEndCardBehaviour() {
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs(["close_reward_after_finished": false]))
+        XCTAssertFalse(rewarded.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_appliesRewardedHtmlSkipOffset() {
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs(["rewarded_html_skip_offset": 5]))
+        XCTAssertEqual(rewarded.htmlSkipOffset?.offset?.intValue, 5)
+    }
+
+    func testSignalDataDidFinish_appliesMediationWatermarkAndVideoType() {
+        let watermark = Data([0x01, 0x02])
+        rewarded.setMediationWatermark(watermark)
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs([:]))
+        XCTAssertEqual(rewarded.ad?.mediationWatermarkData, watermark)
+        XCTAssertEqual(rewarded.ad?.adType, Int(kHyBidAdTypeVideo))
+    }
+
+    /// Records the thread renderAd is first entered on, without rendering.
+    private final class FirstRenderThreadRewardedAd: HyBidRewardedAd {
+        var firstRenderOnMain: Bool?
+        var rendered: XCTestExpectation?
+        override func renderAd(ad: HyBidAd) {
+            guard firstRenderOnMain == nil else { return }
+            firstRenderOnMain = Thread.isMainThread
+            rendered?.fulfill()
+        }
+    }
+
+    func testSignalDataDidFinish_calledFromBackgroundThread_appliesSettingsOnMain() {
+        let spy = FirstRenderThreadRewardedAd(zoneID: "test-zone", andWith: delegate)
+        let rendered = expectation(description: "renderAd entered")
+        spy.rendered = rendered
+        let ad = adWithRemoteConfigs(["close_reward_after_finished": true])
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            spy.signalDataDidFinish(with: ad)
+        }
+
+        wait(for: [rendered], timeout: 5)
+        XCTAssertEqual(spy.firstRenderOnMain, true, "settings and render must run on main, not on the caller's thread")
+        XCTAssertTrue(spy.closeOnFinish)
+    }
+
+    func testSignalDataDidFinish_secondAdWithoutSettings_doesNotInheritFirstAdsValues() {
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs(["close_reward_after_finished": true,
+                                                               "rewarded_html_skip_offset": 12]))
+        XCTAssertTrue(rewarded.closeOnFinish)
+
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs([:]))
+        let defaults = HyBidRewardedAd(zoneID: "test-zone", andWith: delegate)
+        XCTAssertEqual(rewarded.closeOnFinish, defaults.closeOnFinish)
+        XCTAssertEqual(rewarded.htmlSkipOffset?.offset, defaults.htmlSkipOffset?.offset)
+    }
+
+    func testRequest_secondAdWithoutSettings_doesNotInheritFirstAdsValues() {
+        rewarded.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs(["close_reward_after_finished": true,
+                                                                              "rewarded_html_skip_offset": 12]))
+        rewarded.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs([:]))
+        let defaults = HyBidRewardedAd(zoneID: "test-zone", andWith: delegate)
+        XCTAssertEqual(rewarded.closeOnFinish, defaults.closeOnFinish)
+        XCTAssertEqual(rewarded.htmlSkipOffset?.offset, defaults.htmlSkipOffset?.offset)
+    }
+
+    func testSignalDataAndRequestPaths_applyTheSameSettings() {
+        let configs: [String: Any] = ["close_reward_after_finished": true,
+                                      "rewarded_html_skip_offset": 3]
+        let viaRequest = HyBidRewardedAd(zoneID: "test-zone", andWith: delegate)
+        viaRequest.request(HyBidAdRequest(), didLoadWithAd: adWithRemoteConfigs(configs))
+        rewarded.signalDataDidFinish(with: adWithRemoteConfigs(configs))
+
+        XCTAssertEqual(rewarded.closeOnFinish, viaRequest.closeOnFinish)
+        XCTAssertEqual(rewarded.htmlSkipOffset?.offset, viaRequest.htmlSkipOffset?.offset)
+    }
 }
